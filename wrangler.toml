@@ -2,7 +2,7 @@ name = "wtsp-id-bot"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
-[[d1_databases]]
+[[550a5c1d-f898-44ad-99d9-31ddc8277c6a]]
 binding = "DB"
 database_name = "id-manager-db"
 database_id = "YAHAN_APNA_D1_DATABASE_ID_PASTE_KARO"
