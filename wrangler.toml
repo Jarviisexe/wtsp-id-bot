@@ -1,3 +1,11 @@
 name = "wtsp-id-bot"
 main = "src/index.js"
-compatibility_date = "2024-09-23"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "id-manager-db"
+database_id = "550a5c1d-f898-44ad-99d9-31ddc8277c6a"
+
+[triggers]
+crons = ["30 2 * * *"]
