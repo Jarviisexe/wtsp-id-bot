@@ -2,12 +2,12 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // Health check URL
+    // Health check check-string
     if (request.method === "GET") {
       return new Response("Telegram Bot Active & Running!", { status: 200 });
     }
 
-    // Telegram Incoming Webhook
+    // Telegram Incoming Webhook (POST)
     if (request.method === "POST") {
       try {
         const update = await request.json();
@@ -33,14 +33,14 @@ async function handleTelegramUpdate(update, env) {
     const msgId = String(msg.message_id);
     const text = msg.text.trim();
 
-    // 🔒 Security Check 1: Sirf tumhara Telegram Account chalega
+    // 🔒 Security Check 1: User ID verification
     const allowedId = String(env.ALLOWED_USER_ID || "").trim();
     if (allowedId && fromId !== allowedId) {
       await sendTelegram(chatId, "⛔ <b>Access Denied:</b> Yeh private bot hai.", env);
       return;
     }
 
-    // 🔒 Security Check 2: Duplicate messages ignore karo
+    // 🔒 Security Check 2: Duplicate messages rokna
     const seen = await env.DB.prepare("SELECT msg_id FROM processed_messages WHERE msg_id = ?")
       .bind(msgId)
       .first();
@@ -50,19 +50,19 @@ async function handleTelegramUpdate(update, env) {
       .bind(msgId, Date.now())
       .run();
 
-    // Purane logs delete (24h+)
+    // 24 ghante purane processed IDs clean karo
     await env.DB.prepare("DELETE FROM processed_messages WHERE created_at < ?")
       .bind(Date.now() - 86400000)
       .run();
 
-    // Instant Dashboard shortcuts (Zero AI delay)
+    // Fast Shortcut for /start, Hi, Menu, Dashboard
     if (/^(\/start|hi|hello|menu|status|dashboard|report)$/i.test(text)) {
       const dash = await buildDashboard(env);
       await sendTelegram(chatId, dash, env);
       return;
     }
 
-    // AI Brain (Gemini) se Hinglish intent samjho
+    // Gemini AI Brain se Hinglish intent nikalo
     const intent = await parseIntentWithGemini(text, env);
     await executeIntent(intent, chatId, env);
   } catch (err) {
@@ -75,7 +75,7 @@ async function parseIntentWithGemini(userMessage, env) {
   const model = env.GEMINI_MODEL || "gemini-2.5-flash";
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`;
 
-  const systemPrompt = `You are an AI assistant for a personal ID & Guarantee Manager Telegram bot.
+  const systemPrompt = `You are an AI assistant for a personal Telegram ID & Guarantee Manager bot.
 Understand Hinglish/Hindi/English natural messages and return ONLY raw valid JSON (no markdown wrapping) with one of these actions:
 
 1. "ADD_ID": User wants to save a new account.
@@ -102,7 +102,7 @@ Understand Hinglish/Hindi/English natural messages and return ONLY raw valid JSO
 8. "DASHBOARD": User asks for report/dashboard/status.
    Fields: { "action": "DASHBOARD" }
 
-9. "CHAT": Unclear or chit-chat.
+9. "CHAT": Unclear or general question.
    Fields: { "action": "CHAT", "reply": "Short helpful Hinglish reply" }
 
 Rules:
@@ -207,7 +207,6 @@ async function executeIntent(intent, chatId, env) {
       const notify = `🤝 <b>Record Updated!</b>\nID #${row.id} ab <b>${escapeHtml(friend)}</b> ko shared mark ho gayi (${formatIST(now)}).\n\n👇 Niche wale box par tap karo (copy ho jayega) aur seedha WhatsApp par paste kar do:`;
       await sendTelegram(chatId, notify, env);
 
-      // WhatsApp Forward ready block (Single tap copy):
       const copyBox = `<code>Username: ${escapeHtml(row.username)}\nPassword: ${escapeHtml(plainPass)}</code>`;
       return sendTelegram(chatId, copyBox, env);
     }
