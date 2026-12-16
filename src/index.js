@@ -2,44 +2,20 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // Health check
-    if (request.method === "GET" && url.pathname === "/") {
-      return new Response("Bot Active", { status: 200 });
+    // Health check URL
+    if (request.method === "GET") {
+      return new Response("Telegram Bot Active & Running!", { status: 200 });
     }
 
-    // 1. Meta Webhook Verification (GET /webhook)
-    if (request.method === "GET" && url.pathname === "/webhook") {
-      const mode = url.searchParams.get("hub.mode");
-      const token = url.searchParams.get("hub.verify_token");
-      const challenge = url.searchParams.get("hub.challenge");
-
-      if (mode === "subscribe" && token === env.VERIFY_TOKEN) {
-        return new Response(challenge, { status: 200 });
-      }
-      return new Response("Forbidden", { status: 403 });
-    }
-
-    // 2. Incoming WhatsApp Messages (POST /webhook)
-    if (request.method === "POST" && url.pathname === "/webhook") {
-      const rawBody = await request.text();
-
-      // Security Layer 1: Meta HMAC-SHA256 Signature Check
-      const signature = request.headers.get("x-hub-signature-256");
-      const isValid = await verifyMetaSignature(rawBody, signature, env.META_APP_SECRET);
-      if (!isValid) {
-        return new Response("Invalid Signature", { status: 403 });
-      }
-
-      let body;
+    // Telegram Incoming Webhook
+    if (request.method === "POST") {
       try {
-        body = JSON.parse(rawBody);
-      } catch {
+        const update = await request.json();
+        ctx.waitUntil(handleTelegramUpdate(update, env));
+        return new Response("OK", { status: 200 });
+      } catch (err) {
         return new Response("Bad Request", { status: 400 });
       }
-
-      // Meta ko turant 200 OK bhejo aur processing background mein karo
-      ctx.waitUntil(handleWebhook(body, env));
-      return new Response("OK", { status: 200 });
     }
 
     return new Response("Not Found", { status: 404 });
@@ -47,22 +23,24 @@ export default {
 };
 
 // ===================== MAIN HANDLER =====================
-async function handleWebhook(body, env) {
+async function handleTelegramUpdate(update, env) {
   try {
-    const msg = body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-    if (!msg || msg.type !== "text") return;
+    const msg = update?.message || update?.edited_message;
+    if (!msg || !msg.text) return;
 
-    const from = msg.from; // e.g., 919876543210
-    const msgId = msg.id;
-    const text = (msg.text?.body || "").trim();
+    const fromId = String(msg.from?.id);
+    const chatId = msg.chat?.id;
+    const msgId = String(msg.message_id);
+    const text = msg.text.trim();
 
-    // Security Layer 2: Sirf tumhara WhatsApp number allowed hai
-    const allowedNumbers = (env.ALLOWED_PHONE || "").split(",").map((n) => n.trim());
-    if (!allowedNumbers.includes(from)) {
-      return; // Anjaan number ko silent ignore
+    // 🔒 Security Check 1: Sirf tumhara Telegram Account chalega
+    const allowedId = String(env.ALLOWED_USER_ID || "").trim();
+    if (allowedId && fromId !== allowedId) {
+      await sendTelegram(chatId, "⛔ <b>Access Denied:</b> Yeh private bot hai.", env);
+      return;
     }
 
-    // Duplicate Webhook Retry Rokna
+    // 🔒 Security Check 2: Duplicate messages ignore karo
     const seen = await env.DB.prepare("SELECT msg_id FROM processed_messages WHERE msg_id = ?")
       .bind(msgId)
       .first();
@@ -72,38 +50,38 @@ async function handleWebhook(body, env) {
       .bind(msgId, Date.now())
       .run();
 
-    // Purane processed IDs clean karo (24h+)
+    // Purane logs delete (24h+)
     await env.DB.prepare("DELETE FROM processed_messages WHERE created_at < ?")
       .bind(Date.now() - 86400000)
       .run();
 
-    // Instant Dashboard shortcut (Zero AI delay for Hi/Menu)
-    if (/^(hi|hello|hey|menu|start|status|report)$/i.test(text)) {
+    // Instant Dashboard shortcuts (Zero AI delay)
+    if (/^(\/start|hi|hello|menu|status|dashboard|report)$/i.test(text)) {
       const dash = await buildDashboard(env);
-      await sendWhatsApp(from, dash, env);
+      await sendTelegram(chatId, dash, env);
       return;
     }
 
     // AI Brain (Gemini) se Hinglish intent samjho
     const intent = await parseIntentWithGemini(text, env);
-    await executeIntent(intent, from, env);
+    await executeIntent(intent, chatId, env);
   } catch (err) {
-    console.error("Bot Error:", err);
+    console.error("Handler Error:", err);
   }
 }
 
 // ===================== GEMINI AI BRAIN =====================
 async function parseIntentWithGemini(userMessage, env) {
-  const model = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const model = env.GEMINI_MODEL || "gemini-2.5-flash";
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`;
 
-  const systemPrompt = `You are an AI assistant for a personal WhatsApp ID & Guarantee Manager bot.
-Understand Hinglish/Hindi/English messages and return ONLY valid JSON with one of these actions:
+  const systemPrompt = `You are an AI assistant for a personal ID & Guarantee Manager Telegram bot.
+Understand Hinglish/Hindi/English natural messages and return ONLY raw valid JSON (no markdown wrapping) with one of these actions:
 
-1. "ADD_ID": User wants to save a new ID/account.
+1. "ADD_ID": User wants to save a new account.
    Fields: { "action": "ADD_ID", "username": string, "password": string, "supplier": string (default "Self"), "guarantee_days": number (default 0), "notes": string (optional) }
 
-2. "UPDATE_STATUS": User says an ID became unverified or verified.
+2. "UPDATE_STATUS": User marks an ID verified or unverified.
    Fields: { "action": "UPDATE_STATUS", "id": number|null, "username": string|null, "status": "verified"|"unverified" }
 
 3. "SHARE_ID": User gave/shared an ID to a friend/client.
@@ -112,58 +90,56 @@ Understand Hinglish/Hindi/English messages and return ONLY valid JSON with one o
 4. "LIST_IDS": User wants to view IDs (all, verified, unverified, shared, expiring, expired, or by supplier name).
    Fields: { "action": "LIST_IDS", "filter": "all"|"verified"|"unverified"|"shared"|"expiring"|"expired", "supplier": string|null }
 
-5. "SUPPLIER_STATS": User asks how many IDs a specific person/supplier gave, or wants a supplier-wise summary.
+5. "SUPPLIER_STATS": User asks for stats/count of a specific supplier or overall.
    Fields: { "action": "SUPPLIER_STATS", "supplier": string|null }
 
-6. "GET_ID": User asks for details or password of one specific ID by number or username.
+6. "GET_ID": User asks for details/password of one specific ID by number or username.
    Fields: { "action": "GET_ID", "id": number|null, "username": string|null }
 
 7. "DELETE_ID": User wants to delete an ID.
    Fields: { "action": "DELETE_ID", "id": number }
 
-8. "DASHBOARD": User asks for summary/overview/morning report.
+8. "DASHBOARD": User asks for report/dashboard/status.
    Fields: { "action": "DASHBOARD" }
 
-9. "CHAT": General question or unclear message.
-   Fields: { "action": "CHAT", "reply": "Short helpful reply in Hinglish" }
+9. "CHAT": Unclear or chit-chat.
+   Fields: { "action": "CHAT", "reply": "Short helpful Hinglish reply" }
 
 Rules:
-- Extract numbers properly (e.g. "10 din" -> 10, "1 hafta" -> 7, "1 mahina" -> 30).
-- If user mentions "kiski guarantee khatam hone wali hai" -> use LIST_IDS with filter "expiring".
-- Return ONLY raw JSON.`;
-
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: `${systemPrompt}\n\nUser message: "${userMessage}"` }] }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
-    }),
-  });
-
-  if (!res.ok) {
-    return { action: "CHAT", reply: "⚠️ AI se connect nahi ho paya. Thodi der baad try karo ya 'Hi' likho." };
-  }
-
-  const data = await res.json();
-  let raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-  raw = raw.replace(/```json|```/gi, "").trim();
+- Extract guarantee numbers properly ("10 din" -> 10, "1 week" -> 7).
+- Return ONLY JSON.`;
 
   try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: `${systemPrompt}\n\nUser message: "${userMessage}"` }] }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
+      }),
+    });
+
+    if (!res.ok) {
+      return { action: "CHAT", reply: "⚠️ AI connect nahi ho paya. 'Hi' likh kar dashboard dekhein." };
+    }
+
+    const data = await res.json();
+    let raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    raw = raw.replace(/```json|```/gi, "").trim();
     return JSON.parse(raw);
   } catch {
-    return { action: "CHAT", reply: "Samajh nahi aaya bhai. Example: 'Rahul ne ID di hai user123 pass456 10 din guarantee'" };
+    return { action: "CHAT", reply: "Samajh nahi aaya bhai. Example: 'Rahul ne ID di user1 pass123 10 din guarantee'" };
   }
 }
 
 // ===================== ACTION EXECUTOR =====================
-async function executeIntent(intent, to, env) {
+async function executeIntent(intent, chatId, env) {
   const now = Date.now();
 
   switch (intent.action) {
     case "ADD_ID": {
       if (!intent.username || !intent.password) {
-        return sendWhatsApp(to, "❌ Username aur Password dono batao.\nExample: *Rahul ne ID di user123 pass456 10 din guarantee*", env);
+        return sendTelegram(chatId, "❌ Username aur Password dono batao.\n<i>Example: Rahul ne ID di user123 pass456 10 din guarantee</i>", env);
       }
 
       const supplier = (intent.supplier || "Self").trim();
@@ -180,47 +156,46 @@ async function executeIntent(intent, to, env) {
 
       const newId = result.meta?.last_row_id;
       const msg = [
-        `✅ *ID #${newId} Save Ho Gayi!*`,
-        `👤 *Supplier:* ${supplier}`,
-        `🔐 *User:* \`${intent.username.trim()}\``,
-        `🔑 *Pass:* \`${intent.password}\` *(DB mein Encrypted)*`,
-        `📌 *Status:* Verified`,
-        `🕒 *Start:* ${formatIST(now)}`,
+        `✅ <b>ID #${newId} Save Ho Gayi!</b>`,
+        `👤 <b>Supplier:</b> ${escapeHtml(supplier)}`,
+        `🔐 <b>User:</b> <code>${escapeHtml(intent.username.trim())}</code> <i>(Tap to copy)</i>`,
+        `🔑 <b>Pass:</b> <code>${escapeHtml(intent.password)}</code> <i>(Tap to copy)</i>`,
+        `📌 <b>Status:</b> ✅ Verified`,
+        `🕒 <b>Start:</b> ${formatIST(now)}`,
         days > 0
-          ? `⏳ *Guarantee End:* ${formatIST(endAt)} _(${days} din)_`
-          : `⏳ *Guarantee:* Koi guarantee nahi`,
+          ? `⏳ <b>Guarantee End:</b> ${formatIST(endAt)} <i>(${days} din)</i>`
+          : `⏳ <b>Guarantee:</b> Koi guarantee nahi`,
       ].join("\n");
 
-      return sendWhatsApp(to, msg, env);
+      return sendTelegram(chatId, msg, env);
     }
 
     case "UPDATE_STATUS": {
       const row = await findAccount(intent.id, intent.username, env);
-      if (!row) return sendWhatsApp(to, "❌ Yeh ID database mein nahi mili.", env);
+      if (!row) return sendTelegram(chatId, "❌ Yeh ID database mein nahi mili.", env);
 
       const newStatus = intent.status === "unverified" ? "unverified" : "verified";
       await env.DB.prepare("UPDATE accounts SET status = ? WHERE id = ?").bind(newStatus, row.id).run();
 
       let msg =
         newStatus === "unverified"
-          ? `⚠️ *ID #${row.id}* (\`${row.username}\`) ko *Unverified* mark kar diya!`
-          : `✅ *ID #${row.id}* (\`${row.username}\`) wapas *Verified* mark ho gayi!`;
+          ? `⚠️ <b>ID #${row.id}</b> (<code>${escapeHtml(row.username)}</code>) ko <b>Unverified</b> mark kar diya!`
+          : `✅ <b>ID #${row.id}</b> (<code>${escapeHtml(row.username)}</code>) wapas <b>Verified</b> ho gayi!`;
 
-      // Smart Guarantee Check
       if (newStatus === "unverified" && row.guarantee_end_at) {
         if (row.guarantee_end_at > now) {
-          msg += `\n\n💡 *Guarantee Alert:* Yeh ID *${row.supplier}* ne di thi aur iski guarantee abhi *${timeLeft(row.guarantee_end_at, now)}* baaki hai (${formatIST(row.guarantee_end_at)} tak). Replacement maang sakte ho!`;
+          msg += `\n\n💡 <b>Guarantee Alert:</b> Yeh ID <b>${escapeHtml(row.supplier)}</b> ne di thi aur iski guarantee abhi <b>${timeLeft(row.guarantee_end_at, now)}</b> baaki hai (${formatIST(row.guarantee_end_at)} tak). Replacement maang sakte ho!`;
         } else {
-          msg += `\n\n🔴 Is ID ki *${row.supplier}* se guarantee expire ho chuki hai (${formatIST(row.guarantee_end_at)}).`;
+          msg += `\n\n🔴 Is ID ki <b>${escapeHtml(row.supplier)}</b> se guarantee expire ho chuki hai.`;
         }
       }
 
-      return sendWhatsApp(to, msg, env);
+      return sendTelegram(chatId, msg, env);
     }
 
     case "SHARE_ID": {
       const row = await findAccount(intent.id, intent.username, env);
-      if (!row) return sendWhatsApp(to, "❌ Yeh ID nahi mili.", env);
+      if (!row) return sendTelegram(chatId, "❌ Yeh ID nahi mili.", env);
 
       const friend = (intent.friend_name || "Friend").trim();
       await env.DB.prepare("UPDATE accounts SET shared_with = ?, shared_at = ? WHERE id = ?")
@@ -229,38 +204,38 @@ async function executeIntent(intent, to, env) {
 
       const plainPass = await decryptText(row.password_enc, env.ENCRYPTION_KEY);
 
-      await sendWhatsApp(
-        to,
-        `🤝 *Record Updated!*\nID #${row.id} (\`${row.username}\`) ab *${friend}* ko shared mark ho gayi (${formatIST(now)}).\n\n👇 Niche wala message direct *${friend}* ko *Forward* kar do:`,
-        env
-      );
+      const notify = `🤝 <b>Record Updated!</b>\nID #${row.id} ab <b>${escapeHtml(friend)}</b> ko shared mark ho gayi (${formatIST(now)}).\n\n👇 Niche wale box par tap karo (copy ho jayega) aur seedha WhatsApp par paste kar do:`;
+      await sendTelegram(chatId, notify, env);
 
-      // Alag clean message taaki bina copy-paste ke direct Forward ho sake!
-      return sendWhatsApp(to, `Username: ${row.username}\nPassword: ${plainPass}`, env);
+      // WhatsApp Forward ready block (Single tap copy):
+      const copyBox = `<code>Username: ${escapeHtml(row.username)}\nPassword: ${escapeHtml(plainPass)}</code>`;
+      return sendTelegram(chatId, copyBox, env);
     }
 
     case "GET_ID": {
       const row = await findAccount(intent.id, intent.username, env);
-      if (!row) return sendWhatsApp(to, "❌ Yeh ID nahi mili.", env);
+      if (!row) return sendTelegram(chatId, "❌ Yeh ID nahi mili.", env);
 
       const plainPass = await decryptText(row.password_enc, env.ENCRYPTION_KEY);
-      const statusIcon = row.status === "verified" ? "✅ Verified" : "❌ Unverified";
+      const icon = row.status === "verified" ? "✅ Verified" : "❌ Unverified";
       const gText = row.guarantee_end_at
         ? row.guarantee_end_at > now
-          ? `🛡️ Active (${timeLeft(row.guarantee_end_at, now)} baaki | End: ${formatIST(row.guarantee_end_at)})`
+          ? `🛡️ Active (${timeLeft(row.guarantee_end_at, now)} baaki)`
           : `🔴 Expired (${formatIST(row.guarantee_end_at)})`
         : "No Guarantee";
 
       const details = [
-        `📋 *ID #${row.id} Details*`,
-        `👤 Supplier: *${row.supplier}*`,
-        `📌 Status: ${statusIcon}`,
+        `📋 <b>ID #${row.id} Details</b>`,
+        `👤 Supplier: <b>${escapeHtml(row.supplier)}</b>`,
+        `📌 Status: ${icon}`,
         `⏳ Guarantee: ${gText}`,
-        row.shared_with ? `🤝 Shared With: *${row.shared_with}* (${formatIST(row.shared_at)})` : `🤝 Shared: Nahi`,
+        row.shared_with ? `🤝 Shared With: <b>${escapeHtml(row.shared_with)}</b> (${formatIST(row.shared_at)})` : `🤝 Shared: Nahi`,
+        `\n👇 <i>Tap on user/pass to copy:</i>`,
+        `User: <code>${escapeHtml(row.username)}</code>`,
+        `Pass: <code>${escapeHtml(plainPass)}</code>`,
       ].join("\n");
 
-      await sendWhatsApp(to, details, env);
-      return sendWhatsApp(to, `Username: ${row.username}\nPassword: ${plainPass}`, env);
+      return sendTelegram(chatId, details, env);
     }
 
     case "LIST_IDS": {
@@ -277,7 +252,7 @@ async function executeIntent(intent, to, env) {
       else if (intent.filter === "shared") query += " AND shared_with IS NOT NULL";
       else if (intent.filter === "expiring") {
         query += " AND guarantee_end_at IS NOT NULL AND guarantee_end_at > ? AND guarantee_end_at <= ?";
-        params.push(now, now + 48 * 3600000); // Agle 48 ghante mein expire hone wali
+        params.push(now, now + 48 * 3600000);
       } else if (intent.filter === "expired") {
         query += " AND guarantee_end_at IS NOT NULL AND guarantee_end_at <= ?";
         params.push(now);
@@ -287,24 +262,24 @@ async function executeIntent(intent, to, env) {
       const { results } = await env.DB.prepare(query).bind(...params).all();
 
       if (!results.length) {
-        return sendWhatsApp(to, "📭 Is filter mein koi ID nahi mili.", env);
+        return sendTelegram(chatId, "📭 Is filter mein koi ID nahi mili.", env);
       }
 
-      const lines = [`📋 *IDs List (${intent.supplier || intent.filter || "All"}) — ${results.length} mili:*\n`];
+      const lines = [`📋 <b>IDs List (${escapeHtml(intent.supplier || intent.filter || "All")}) — ${results.length} mili:</b>\n`];
       for (const r of results) {
         const pass = await decryptText(r.password_enc, env.ENCRYPTION_KEY);
         const icon = r.status === "verified" ? "✅" : "❌";
         const gInfo = r.guarantee_end_at
           ? r.guarantee_end_at > now
             ? `⏳ ${timeLeft(r.guarantee_end_at, now)}`
-            : `🔴 Expired`
+            : `🔴 Exp.`
           : "No G.";
-        const shareInfo = r.shared_with ? ` | 🤝 ${r.shared_with}` : "";
+        const shareInfo = r.shared_with ? ` | 🤝 ${escapeHtml(r.shared_with)}` : "";
 
-        lines.push(`*#${r.id}* ${icon} \`${r.username}\` / \`${pass}\`\n   👤 ${r.supplier} | ${gInfo}${shareInfo}`);
+        lines.push(`<b>#${r.id}</b> ${icon} <code>${escapeHtml(r.username)}</code> / <code>${escapeHtml(pass)}</code>\n   👤 ${escapeHtml(r.supplier)} | ${gInfo}${shareInfo}`);
       }
 
-      return sendWhatsApp(to, lines.join("\n\n").slice(0, 4000), env);
+      return sendTelegram(chatId, lines.join("\n\n"), env);
     }
 
     case "SUPPLIER_STATS": {
@@ -313,7 +288,7 @@ async function executeIntent(intent, to, env) {
           .bind(`%${intent.supplier.toLowerCase()}%`)
           .all();
 
-        if (!results.length) return sendWhatsApp(to, `📭 *${intent.supplier}* ki koi ID nahi mili.`, env);
+        if (!results.length) return sendTelegram(chatId, `📭 <b>${escapeHtml(intent.supplier)}</b> ki koi ID nahi mili.`, env);
 
         const total = results.length;
         const ver = results.filter((r) => r.status === "verified").length;
@@ -323,17 +298,17 @@ async function executeIntent(intent, to, env) {
         const shared = results.filter((r) => r.shared_with).length;
 
         const msg = [
-          `📊 *${results[0].supplier} ka Poora Hisaab:*`,
-          `📦 Total IDs: *${total}*`,
-          `✅ Verified: *${ver}*`,
-          `❌ Unverified: *${unv}*`,
-          `🤝 Shared: *${shared}*`,
-          `🛡️ Guarantee Active: *${activeG}*`,
-          `🔴 Guarantee Expired: *${expG}*`,
-          `\n_List dekhne ke liye likho: "${results[0].supplier} ki list dikhao"_`,
+          `📊 <b>${escapeHtml(results[0].supplier)} ka Poora Hisaab:</b>`,
+          `📦 Total IDs: <b>${total}</b>`,
+          `✅ Verified: <b>${ver}</b>`,
+          `❌ Unverified: <b>${unv}</b>`,
+          `🤝 Shared: <b>${shared}</b>`,
+          `🛡️ Guarantee Active: <b>${activeG}</b>`,
+          `🔴 Guarantee Expired: <b>${expG}</b>`,
+          `\n<i>List dekhne ke liye likho: "${escapeHtml(results[0].supplier)} list"</i>`,
         ].join("\n");
 
-        return sendWhatsApp(to, msg, env);
+        return sendTelegram(chatId, msg, env);
       } else {
         const { results } = await env.DB.prepare(
           `SELECT supplier,
@@ -343,37 +318,33 @@ async function executeIntent(intent, to, env) {
            FROM accounts GROUP BY LOWER(supplier) ORDER BY total DESC`
         ).all();
 
-        if (!results.length) return sendWhatsApp(to, "📭 Abhi database khali hai.", env);
+        if (!results.length) return sendTelegram(chatId, "📭 Abhi database khali hai.", env);
 
-        const lines = ["📊 *Sabhi Suppliers ka Record:*\n"];
+        const lines = ["📊 <b>Sabhi Suppliers ka Record:</b>\n"];
         for (const s of results) {
-          lines.push(`👤 *${s.supplier}* — Total: *${s.total}* (✅ ${s.verified} | ❌ ${s.unverified})`);
+          lines.push(`👤 <b>${escapeHtml(s.supplier)}</b> — Total: <b>${s.total}</b> (✅ ${s.verified} | ❌ ${s.unverified})`);
         }
-        return sendWhatsApp(to, lines.join("\n"), env);
+        return sendTelegram(chatId, lines.join("\n"), env);
       }
     }
 
     case "DELETE_ID": {
-      if (!intent.id) return sendWhatsApp(to, "❌ Delete karne ke liye ID number batao (jaise: 'ID 5 delete karo').", env);
+      if (!intent.id) return sendTelegram(chatId, "❌ Delete karne ke liye ID number batao (jaise: 'ID 5 delete karo').", env);
       await env.DB.prepare("DELETE FROM accounts WHERE id = ?").bind(intent.id).run();
-      return sendWhatsApp(to, `🗑️ *ID #${intent.id}* permanently delete ho gayi.`, env);
+      return sendTelegram(chatId, `🗑️ <b>ID #${intent.id}</b> delete ho gayi.`, env);
     }
 
     case "DASHBOARD": {
       const dash = await buildDashboard(env);
-      return sendWhatsApp(to, dash, env);
+      return sendTelegram(chatId, dash, env);
     }
 
     default:
-      return sendWhatsApp(
-        to,
-        intent.reply || "👋 *Hi!* Mujhe normal Hinglish mein batao kya karna hai (jaise: 'Rahul ne ID di user pass 7 din guarantee').",
-        env
-      );
+      return sendTelegram(chatId, intent.reply || "👋 <b>Hi!</b> Mujhe normal Hinglish mein bolo kya karna hai (jaise: 'Rahul ne ID di user pass 7 din guarantee').", env);
   }
 }
 
-// ===================== DASHBOARD REPORT =====================
+// ===================== DASHBOARD =====================
 async function buildDashboard(env) {
   const now = Date.now();
   const next48h = now + 48 * 3600000;
@@ -386,23 +357,23 @@ async function buildDashboard(env) {
   const expiring = results.filter((r) => r.guarantee_end_at && r.guarantee_end_at > now && r.guarantee_end_at <= next48h);
 
   let msg = [
-    `📋 *ID Manager Dashboard*`,
+    `📋 <b>ID Manager Dashboard</b>`,
     `🕒 ${formatIST(now)}`,
-    `───────────────`,
-    `📦 Total IDs: *${total}*`,
-    `✅ Verified: *${ver}*`,
-    `❌ Unverified: *${unv}*`,
-    `🤝 Shared: *${shared}*`,
+    `────────────────────`,
+    `📦 Total IDs: <b>${total}</b>`,
+    `✅ Verified: <b>${ver}</b>`,
+    `❌ Unverified: <b>${unv}</b>`,
+    `🤝 Shared: <b>${shared}</b>`,
   ].join("\n");
 
   if (expiring.length > 0) {
-    msg += `\n\n⏰ *Guarantee Expiring Soon (48h):*`;
+    msg += `\n\n⏰ <b>Guarantee Expiring Soon (48h):</b>`;
     for (const r of expiring.slice(0, 5)) {
-      msg += `\n⚠️ *#${r.id}* (${r.supplier}) — *${timeLeft(r.guarantee_end_at, now)}* baaki`;
+      msg += `\n⚠️ <b>#${r.id}</b> (${escapeHtml(r.supplier)}) — <b>${timeLeft(r.guarantee_end_at, now)}</b> baaki`;
     }
   }
 
-  msg += `\n\n💬 *Aise baat karo:*\n• _"Rahul ne ID di user1 pass123 10 din guarantee"_\n• _"Verified IDs dikhao"_\n• _"ID 2 unverified ho gayi"_\n• _"ID 2 Aman ko de di"_\n• _"Rahul ki kitni IDs hain?"_`;
+  msg += `\n\n💬 <b>Try Commands:</b>\n• <i>Rahul ne ID di user1 pass123 10 din guarantee</i>\n• <i>Verified IDs dikhao</i>\n• <i>ID 1 unverified ho gayi</i>\n• <i>ID 1 Aman ko de di</i>\n• <i>Rahul ka hisaab dikhao</i>`;
   return msg;
 }
 
@@ -419,53 +390,28 @@ async function findAccount(id, username, env) {
   return null;
 }
 
-async function sendWhatsApp(to, bodyText, env) {
-  const version = env.WA_API_VERSION || "v26.0";
-  const url = `https://graph.facebook.com/${version}/${env.PHONE_NUMBER_ID}/messages`;
-
+async function sendTelegram(chatId, htmlText, env) {
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/sendMessage`;
   await fetch(url, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.WHATSAPP_TOKEN}`,
-      "Content-Type": "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      messaging_product: "whatsapp",
-      to,
-      type: "text",
-      text: { body: bodyText },
+      chat_id: chatId,
+      text: htmlText,
+      parse_mode: "HTML",
     }),
   });
 }
 
-// Meta HMAC-SHA256 Webhook Verification (Constant-time)
-async function verifyMetaSignature(rawBody, signatureHeader, appSecret) {
-  if (!signatureHeader || !appSecret) return false;
-  const expectedPrefix = "sha256=";
-  if (!signatureHeader.startsWith(expectedPrefix)) return false;
-
-  const receivedHex = signatureHeader.slice(expectedPrefix.length);
-  const enc = new TextEncoder();
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(appSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(rawBody));
-  const computedHex = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-
-  if (receivedHex.length !== computedHex.length) return false;
-  let diff = 0;
-  for (let i = 0; i < receivedHex.length; i++) {
-    diff |= receivedHex.charCodeAt(i) ^ computedHex.charCodeAt(i);
-  }
-  return diff === 0;
+function escapeHtml(str) {
+  if (!str) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
-// AES-256-GCM Encryption for Passwords
+// AES-256-GCM Encryption
 async function getAesKey(secret) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
   return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
@@ -491,7 +437,6 @@ async function decryptText(encryptedStr, secret) {
   }
 }
 
-// India Time (IST) & Countdown Formatter
 function formatIST(ms) {
   return new Date(ms).toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
