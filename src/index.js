@@ -308,7 +308,6 @@ function parseFourLineBlocks(text) {
     .replace(/\b(instant|ko|mein|me|ke|saath|sath|guarantee|rs|₹)\b/gi, " ")
     .replace(/\s+/g, " ").trim();
 
-  // Check Instant Sell ("sell Aman 7 din 500" ya "sell 7")
   let instantSell = null;
   const sellMatch = extraText.match(/\bsell\b(?:\s+(?!din\b|day\b|days\b)([a-zA-Z_-]+))?(?:\s+(\d+)\s*(?:din|day|days|d)?)?(?:\s+(\d+))?/i);
   if (sellMatch) {
@@ -339,25 +338,19 @@ function parseFourLineBlocks(text) {
 
 // ===================== INSTANT 0.05s LOCAL SHORTCUTS =====================
 function tryLocalRegex(text) {
-  // 0. Exact 4-Line Block(s) + optional Personal / Instant Sell
   const blockResult = parseFourLineBlocks(text);
   if (blockResult) return blockResult;
 
-  // 1. "next" / "ek id do" -> Pick safest fresh Stock ID!
   if (/^(next|next id|ek id do|id do|give id)$/i.test(text)) return { action: "GET_NEXT_ID" };
-
-  // 2. Direct Phone Prefix Search (4+ digits) or Email Search
   if (/^\d{4,13}$/.test(text)) return { action: "SEARCH_ID", query: text };
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return { action: "SEARCH_ID", query: text };
 
   const searchMatch = text.match(/^(?:no|num|number|phone|mail|email|search|find)\s+(\S+)$/i);
   if (searchMatch) return { action: "SEARCH_ID", query: searchMatch[1] };
 
-  // 3. Single ID Lookup ("id 5" / "#5")
   const getMatch = text.match(/^(?:id\s*#?|get\s*#?|#)(\d+)$/i);
   if (getMatch) return { action: "GET_ID", id: Number(getMatch[1]) };
 
-  // 4. Status & Category Shortcuts
   const unvMatch = text.match(/^(?:unv|unverified|kharab)\s*#?(\d+)$/i) || text.match(/^(?:id\s*#?|#)(\d+)\s+(?:unv|unverified|kharab)$/i);
   if (unvMatch) return { action: "UPDATE_STATUS", ids: [Number(unvMatch[1])], status: "unverified" };
 
@@ -367,7 +360,6 @@ function tryLocalRegex(text) {
   const persMatch = text.match(/^(?:personal|pers)\s*#?(\d+)$/i) || text.match(/^(?:id\s*#?|#)(\d+)\s+personal$/i);
   if (persMatch) return { action: "MOVE_CATEGORY", ids: [Number(persMatch[1])], category: "personal" };
 
-  // 5. Quick Sell / Give ("sell 5 10", "sell 5 Aman 7 500", "sell 5 Aman", "give 5 Rohit")
   const sellQuick = text.match(/^sell\s+#?(\d+)(?:\s+(?!\d+$)([a-zA-Z_-]+))?(?:\s+(\d+)\s*(?:din|days?|d)?)?(?:\s+(\d+))?$/i);
   if (sellQuick) {
     return {
@@ -381,7 +373,6 @@ function tryLocalRegex(text) {
   const giveQuick = text.match(/^(?:give|gift|friend|dost)\s+#?(\d+)(?:\s+([a-zA-Z0-9_-]+))?$/i);
   if (giveQuick) return { action: "GIVE_ID", id: Number(giveQuick[1]), friend_name: giveQuick[2] || "Friend" };
 
-  // 6. Quick Add ("add user pass 10 rahul")
   const addQuick = text.match(/^add\s+(\S+)\s+(\S+)(?:\s+(\d+))?(?:\s+(.+))?$/i);
   if (addQuick) {
     return {
@@ -393,7 +384,6 @@ function tryLocalRegex(text) {
     };
   }
 
-  // 7. Lists & Exports
   if (/^(stock|available|fresh)$/i.test(text)) return { action: "LIST_IDS", filter: "stock" };
   if (/^(verified|active|verified ids)$/i.test(text)) return { action: "LIST_IDS", filter: "verified" };
   if (/^(unverified|bad|kharab|unverified ids)$/i.test(text)) return { action: "LIST_IDS", filter: "unverified" };
@@ -497,8 +487,7 @@ ACTION: DELETE_ID
 ID: <id>
 
 15. General chat/greetings/questions/missing user-pass:
-ACTION: CHAT
-REPLY: <Short witty Hinglish reply>`;
+REPLY: <Write ONLY the short witty Hinglish reply directly without "CHAT:" prefix>`;
 
   let lastErr = "";
 
@@ -637,9 +626,12 @@ function parseTextBrainOutput(rawText) {
   }
 
   const replyMatch = clean.match(/REPLY:\s*([\s\S]+)/i);
-  if (replyMatch) return { action: "CHAT", reply: replyMatch[1].trim() };
+  if (replyMatch) {
+    return { action: "CHAT", reply: replyMatch[1].replace(/^(?:ACTION\s*:\s*CHAT\s*[:\-\n]*|CHAT\s*:\s*|REPLY\s*:\s*)+/i, "").trim() };
+  }
 
-  return { action: "CHAT", reply: rawText.trim() };
+  const cleanChat = clean.replace(/^(?:ACTION\s*:\s*CHAT\s*[:\-\n]*|CHAT\s*:\s*|REPLY\s*:\s*)+/i, "").trim();
+  return { action: "CHAT", reply: cleanChat || rawText.trim() };
 }
 
 // ===================== ACTION EXECUTOR =====================
