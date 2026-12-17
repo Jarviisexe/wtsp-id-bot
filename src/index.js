@@ -3,11 +3,12 @@ const seenRam = new Set();
 let historyRam = null;
 let ownerSaved = false;
 let migrated = false;
+let commandsSet = false;
 
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX Easy-Pro (Next-ID + Dual-Guarantee + Dual-AI) Live!", { status: 200 });
+      return new Response("JarviisX Pro Max (Reverified + Menu Hub + Dual-AI) Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -35,7 +36,8 @@ async function ensureSchema(env) {
       id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, password_enc TEXT NOT NULL,
       supplier TEXT DEFAULT 'Self', status TEXT DEFAULT 'verified', guarantee_days REAL DEFAULT 0,
       created_at INTEGER NOT NULL, guarantee_end_at INTEGER, shared_with TEXT, shared_at INTEGER, notes TEXT,
-      email TEXT, phone TEXT, category TEXT DEFAULT 'supplier', supplier_guarantee_end_at INTEGER
+      email TEXT, phone TEXT, category TEXT DEFAULT 'supplier', supplier_guarantee_end_at INTEGER,
+      reverify_count INTEGER DEFAULT 0, last_reverified_at INTEGER
     )`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS processed_messages (msg_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL)`),
@@ -48,6 +50,8 @@ async function ensureSchema(env) {
     env.DB.prepare("ALTER TABLE accounts ADD COLUMN phone TEXT").run(),
     env.DB.prepare("ALTER TABLE accounts ADD COLUMN category TEXT DEFAULT 'supplier'").run(),
     env.DB.prepare("ALTER TABLE accounts ADD COLUMN supplier_guarantee_end_at INTEGER").run(),
+    env.DB.prepare("ALTER TABLE accounts ADD COLUMN reverify_count INTEGER DEFAULT 0").run(),
+    env.DB.prepare("ALTER TABLE accounts ADD COLUMN last_reverified_at INTEGER").run(),
   ]);
 }
 
@@ -87,6 +91,11 @@ async function handleUpdate(update, env) {
       ownerSaved = true;
       bgTasks.push(env.DB.prepare("INSERT OR REPLACE INTO bot_meta (k, v) VALUES ('owner_chat_id', ?)").bind(String(chatId)).run());
     }
+    if (!commandsSet) {
+      commandsSet = true;
+      bgTasks.push(registerCommands(env));
+    }
+
     bgTasks.push(
       env.DB.prepare("INSERT OR IGNORE INTO processed_messages (msg_id, created_at) VALUES (?, ?)").bind(dedupId, Date.now()).run(),
       env.DB.prepare("DELETE FROM processed_messages WHERE created_at < ?").bind(Date.now() - 86400000).run()
@@ -108,15 +117,33 @@ async function handleUpdate(update, env) {
 
     if (!text) return;
 
-    // 1. Instant Dashboard (/start, menu, status)
-    if (/^(\/start|menu|dashboard|status|report)$/i.test(text)) {
+    // 1. Main Menu / Start (Attaches Permanent Bottom Keyboard + Inline Hub)
+    if (/^(\/start|\/menu|📊\s*menu\s*\/?\s*home|menu|dashboard|status|report)$/i.test(text)) {
+      if (/^(\/start|\/menu)$/i.test(text)) {
+        await sendBottomKeyboard(chatId, env);
+      }
       const { msg: dash, buttons } = await buildDashboard(env);
       await sendTelegram(chatId, dash, env, buttons);
       await Promise.allSettled(bgTasks);
       return;
     }
 
-    // 2. Clear Memory
+    // 2. Tools & Hisaab Sub-Menu
+    if (/^(⚙️\s*tools\s*&?\s*hisaab|tools|more tools|\/tools)$/i.test(text)) {
+      const { msg: tMsg, buttons } = buildToolsMenu();
+      await sendTelegram(chatId, tMsg, env, buttons);
+      await Promise.allSettled(bgTasks);
+      return;
+    }
+
+    // 3. Help / Quick Guide
+    if (/^(\/help|help|guide|commands)$/i.test(text)) {
+      await sendTelegram(chatId, buildHelpGuide(), env, [[{ text: "🏠 Main Menu", callback_data: "dash:main" }]]);
+      await Promise.allSettled(bgTasks);
+      return;
+    }
+
+    // 4. Clear Memory
     if (/^(clear memory|forget|reset chat)$/i.test(text)) {
       historyRam = [];
       await env.DB.prepare("DELETE FROM chat_history").run();
@@ -125,7 +152,7 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 3. Instant 0.05s Local Shortcuts (4-Line + Next + Search + Quick Actions)
+    // 5. Instant 0.05s Local Shortcuts (Reverified + 4-Line + Bottom Buttons + Search)
     const local = tryLocalRegex(text);
     if (local) {
       await executeIntent(local, chatId, env, text, bgTasks);
@@ -133,7 +160,7 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 4. Parallel Typing + Dual-Brain AI
+    // 6. Parallel Typing + Dual-Brain AI
     bgTasks.push(sendTyping(chatId, env));
     const intent = await askTurboAIBrain(text, env);
     await executeIntent(intent, chatId, env, text, bgTasks);
@@ -167,6 +194,19 @@ async function handleCallback(cb, env) {
       await sendTelegram(chatId, msg, env, buttons);
       break;
     }
+    case "tools": {
+      const { msg, buttons } = buildToolsMenu();
+      await sendTelegram(chatId, msg, env, buttons);
+      break;
+    }
+    case "help":
+      await sendTelegram(chatId, buildHelpGuide(), env, [[{ text: "⬅️ Back", callback_data: "tools:main" }]]);
+      break;
+    case "clearmem":
+      historyRam = [];
+      await env.DB.prepare("DELETE FROM chat_history").run();
+      await sendTelegram(chatId, "🧹 AI Chat Memory saaf ho gayi!", env);
+      break;
     case "next":
       await executeIntent({ action: "GET_NEXT_ID" }, chatId, env, null, bgTasks);
       break;
@@ -187,6 +227,9 @@ async function handleCallback(cb, env) {
       break;
     case "ver":
       await executeIntent({ action: "UPDATE_STATUS", ids: [Number(arg)], status: "verified" }, chatId, env, null, bgTasks);
+      break;
+    case "rev":
+      await executeIntent({ action: "UPDATE_STATUS", ids: [Number(arg)], status: "reverified" }, chatId, env, null, bgTasks);
       break;
     case "pers":
       await executeIntent({ action: "MOVE_CATEGORY", ids: [Number(arg)], category: "personal" }, chatId, env, null, bgTasks);
@@ -247,7 +290,7 @@ async function transcribeVoice(fileId, env) {
     const form = new FormData();
     form.append("file", new Blob([audioBuf], { type: "audio/ogg" }), "voice.ogg");
     form.append("model", "whisper-large-v3-turbo");
-    form.append("prompt", "Hinglish, Hindi, English, ID, password, next, verified, unverified, free adhar, personal, sell, give, guarantee, udhaar");
+    form.append("prompt", "Hinglish, Hindi, English, ID, password, next, verified, unverified, reverified, free adhar, personal, sell, give, guarantee, udhaar");
 
     const gRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
       method: "POST",
@@ -261,44 +304,91 @@ async function transcribeVoice(fileId, env) {
   }
 }
 
-// ===================== 4-LINE BLOCK DETECTOR + INSTANT SELL =====================
-function parseFourLineBlocks(text) {
+// ===================== SMART BLOCK PARSER (4-LINE & 2-LINE REVERIFIED) =====================
+function parseSmartBlocks(text) {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length < 4) return null;
+  if (!lines.length) return null;
 
   const items = [];
   const used = new Set();
 
-  for (let i = 0; i <= lines.length - 4; i++) {
-    if (used.has(i)) continue;
-    const u = lines[i];
-    const p = lines[i + 1];
-    const e = lines[i + 2];
-    const m = lines[i + 3];
+  // Pass 1: 4-Line Blocks (User / Pass [>> Reverified] / Email / Phone [Tag])
+  if (lines.length >= 4) {
+    for (let i = 0; i <= lines.length - 4; i++) {
+      if (used.has(i)) continue;
+      const u = lines[i];
+      const pMatch = lines[i + 1].match(/^(\S+)(?:\s*(?:>>|->|—|\|)\s*(reverified|reverify|verified|unverified)\b.*)?$/i);
+      const e = lines[i + 2];
+      const m = lines[i + 3];
 
-    const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
-    const pValid = p && !/\s/.test(p);
-    const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(e);
-    const isDashEmail = /^(-|none|na|no)$/i.test(e);
-    const phoneMatch = m.match(/^(?:\+?91[\s-]?)?(\d{7,12})(?:\s+(.*))?$/);
+      const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
+      const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(e);
+      const isDashEmail = /^(-|none|na|no)$/i.test(e);
+      const phoneMatch = m.match(/^(?:\+?91[\s-]?)?(\d{7,12})(?:\s+(.*))?$/);
 
-    if (uValid && pValid && (isEmail || isDashEmail) && phoneMatch) {
-      used.add(i); used.add(i + 1); used.add(i + 2); used.add(i + 3);
-      const phone = phoneMatch[1];
-      const tag = (phoneMatch[2] || "").trim();
+      if (uValid && pMatch && (isEmail || isDashEmail) && phoneMatch) {
+        used.add(i); used.add(i + 1); used.add(i + 2); used.add(i + 3);
+        const p = pMatch[1];
+        const inlineTag = (pMatch[2] || "").toLowerCase();
+        const phone = phoneMatch[1];
+        const tag = (phoneMatch[2] || "").trim();
 
-      let category = "free_adhar";
-      let supplier = "FREE ADHAR";
-      if (/personal/i.test(tag)) {
-        category = "personal";
-        supplier = "Personal";
-      } else if (tag && !/free\s*a+d+h+a+r+/i.test(tag)) {
-        category = "supplier";
-        supplier = tag;
+        let status = "verified";
+        if (/^rev/i.test(inlineTag) || /reverify|reverified/i.test(tag)) status = "reverified";
+        else if (/^unv/i.test(inlineTag)) status = "unverified";
+
+        let category = "free_adhar";
+        let supplier = "FREE ADHAR";
+        if (/personal/i.test(tag)) { category = "personal"; supplier = "Personal"; }
+        else if (tag && !/free\s*a+d+h+a+r+|reverify|reverified/i.test(tag)) { category = "supplier"; supplier = tag; }
+
+        items.push({ username: u, password: p, email: isEmail ? e : null, phone, category, supplier, status, upsertReverify: status === "reverified" });
+        i += 3;
       }
+    }
+  }
 
-      items.push({ username: u, password: p, email: isEmail ? e : null, phone, category, supplier });
-      i += 3;
+  // Pass 2: 2-Line Blocks ("imranmaliik \n Imran@1720 >> Reverified ☑️")
+  if (lines.length >= 2) {
+    for (let i = 0; i <= lines.length - 2; i++) {
+      if (used.has(i) || used.has(i + 1)) continue;
+      const u = lines[i];
+      const pMatch = lines[i + 1].match(/^(\S+)\s*(?:>>|->|—|\|)\s*(reverified|reverify|verified|unverified)\b.*$/i) ||
+                     lines[i + 1].match(/^(\S+)\s+(reverified|reverify)\b.*$/i);
+
+      const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
+      if (uValid && pMatch) {
+        used.add(i); used.add(i + 1);
+        const p = pMatch[1];
+        const stRaw = pMatch[2].toLowerCase();
+        const status = stRaw.startsWith("rev") ? "reverified" : stRaw;
+        items.push({
+          username: u, password: p, email: null, phone: null,
+          category: status === "reverified" ? "reverified" : "self",
+          supplier: status === "reverified" ? "Reverified" : "Self",
+          status,
+          upsertReverify: status === "reverified",
+        });
+        i += 1;
+      }
+    }
+  }
+
+  // Pass 3: Single-line ("imranmaliik Imran@1720 >> Reverified ☑️")
+  for (let i = 0; i < lines.length; i++) {
+    if (used.has(i)) continue;
+    const singleMatch = lines[i].match(/^(\S+)\s*(?:\/|\||\s)\s*(\S+)\s*(?:>>|->|—)\s*(reverified|reverify|verified|unverified)\b.*$/i);
+    if (singleMatch) {
+      used.add(i);
+      const stRaw = singleMatch[3].toLowerCase();
+      const status = stRaw.startsWith("rev") ? "reverified" : stRaw;
+      items.push({
+        username: singleMatch[1], password: singleMatch[2], email: null, phone: null,
+        category: status === "reverified" ? "reverified" : "self",
+        supplier: status === "reverified" ? "Reverified" : "Self",
+        status,
+        upsertReverify: status === "reverified",
+      });
     }
   }
 
@@ -311,11 +401,7 @@ function parseFourLineBlocks(text) {
   let instantSell = null;
   const sellMatch = extraText.match(/\bsell\b(?:\s+(?!din\b|day\b|days\b)([a-zA-Z_-]+))?(?:\s+(\d+)\s*(?:din|day|days|d)?)?(?:\s+(\d+))?/i);
   if (sellMatch) {
-    instantSell = {
-      buyer: sellMatch[1] || "Sold",
-      days: Number(sellMatch[2]) || 0,
-      price: Number(sellMatch[3]) || 0,
-    };
+    instantSell = { buyer: sellMatch[1] || "Sold", days: Number(sellMatch[2]) || 0, price: Number(sellMatch[3]) || 0 };
   }
 
   const wantPersonal = !instantSell && /\bpersonal\b/i.test(extraText);
@@ -338,18 +424,27 @@ function parseFourLineBlocks(text) {
 
 // ===================== INSTANT 0.05s LOCAL SHORTCUTS =====================
 function tryLocalRegex(text) {
-  const blockResult = parseFourLineBlocks(text);
+  // 0. 4-Line / 2-Line Reverified / 1-Line Smart Blocks
+  const blockResult = parseSmartBlocks(text);
   if (blockResult) return blockResult;
 
-  if (/^(next|next id|ek id do|id do|give id)$/i.test(text)) return { action: "GET_NEXT_ID" };
+  // 1. Next ID (Keyboard Button + Slash + Text)
+  if (/^(\/next|⚡\s*next\s*id|next|next id|ek id do|id do|give id)$/i.test(text)) return { action: "GET_NEXT_ID" };
+
+  // 2. Direct Phone Prefix Search (4+ digits) or Email Search
   if (/^\d{4,13}$/.test(text)) return { action: "SEARCH_ID", query: text };
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return { action: "SEARCH_ID", query: text };
 
   const searchMatch = text.match(/^(?:no|num|number|phone|mail|email|search|find)\s+(\S+)$/i);
   if (searchMatch) return { action: "SEARCH_ID", query: searchMatch[1] };
 
+  // 3. Single ID Lookup ("id 5" / "#5")
   const getMatch = text.match(/^(?:id\s*#?|get\s*#?|#)(\d+)$/i);
   if (getMatch) return { action: "GET_ID", id: Number(getMatch[1]) };
+
+  // 4. Status & Category Shortcuts (Including Reverified!)
+  const revMatch = text.match(/^(?:rev|reverify|reverified)\s*#?(\d+)$/i) || text.match(/^(?:id\s*#?|#)(\d+)\s+(?:rev|reverify|reverified)$/i);
+  if (revMatch) return { action: "UPDATE_STATUS", ids: [Number(revMatch[1])], status: "reverified" };
 
   const unvMatch = text.match(/^(?:unv|unverified|kharab)\s*#?(\d+)$/i) || text.match(/^(?:id\s*#?|#)(\d+)\s+(?:unv|unverified|kharab)$/i);
   if (unvMatch) return { action: "UPDATE_STATUS", ids: [Number(unvMatch[1])], status: "unverified" };
@@ -360,41 +455,39 @@ function tryLocalRegex(text) {
   const persMatch = text.match(/^(?:personal|pers)\s*#?(\d+)$/i) || text.match(/^(?:id\s*#?|#)(\d+)\s+personal$/i);
   if (persMatch) return { action: "MOVE_CATEGORY", ids: [Number(persMatch[1])], category: "personal" };
 
+  // 5. Quick Sell / Give
   const sellQuick = text.match(/^sell\s+#?(\d+)(?:\s+(?!\d+$)([a-zA-Z_-]+))?(?:\s+(\d+)\s*(?:din|days?|d)?)?(?:\s+(\d+))?$/i);
   if (sellQuick) {
     return {
-      action: "SELL_ID",
-      id: Number(sellQuick[1]),
-      buyer: sellQuick[2] || "Sold",
-      guarantee_days: Number(sellQuick[3]) || 0,
-      price: Number(sellQuick[4]) || 0,
+      action: "SELL_ID", id: Number(sellQuick[1]), buyer: sellQuick[2] || "Sold",
+      guarantee_days: Number(sellQuick[3]) || 0, price: Number(sellQuick[4]) || 0,
     };
   }
   const giveQuick = text.match(/^(?:give|gift|friend|dost)\s+#?(\d+)(?:\s+([a-zA-Z0-9_-]+))?$/i);
   if (giveQuick) return { action: "GIVE_ID", id: Number(giveQuick[1]), friend_name: giveQuick[2] || "Friend" };
 
+  // 6. Quick Add
   const addQuick = text.match(/^add\s+(\S+)\s+(\S+)(?:\s+(\d+))?(?:\s+(.+))?$/i);
   if (addQuick) {
     return {
-      action: "ADD_BULK",
-      supplier: addQuick[4] || "Self",
-      category: "supplier",
-      guarantee_days: Number(addQuick[3]) || 0,
-      items: [{ username: addQuick[1], password: addQuick[2] }],
+      action: "ADD_BULK", supplier: addQuick[4] || "Self", category: "supplier",
+      guarantee_days: Number(addQuick[3]) || 0, items: [{ username: addQuick[1], password: addQuick[2] }],
     };
   }
 
-  if (/^(stock|available|fresh)$/i.test(text)) return { action: "LIST_IDS", filter: "stock" };
-  if (/^(verified|active|verified ids)$/i.test(text)) return { action: "LIST_IDS", filter: "verified" };
-  if (/^(unverified|bad|kharab|unverified ids)$/i.test(text)) return { action: "LIST_IDS", filter: "unverified" };
-  if (/^(shared|sold|sold ids|shared ids)$/i.test(text)) return { action: "LIST_IDS", filter: "shared" };
+  // 7. Keyboard Buttons & Slash Commands & Lists
+  if (/^(\/stock|🟢\s*stock|stock|available|fresh)$/i.test(text)) return { action: "LIST_IDS", filter: "stock" };
+  if (/^(\/reverified|🔁\s*reverified|reverified|reverify|rev list)$/i.test(text)) return { action: "LIST_IDS", filter: "reverified" };
+  if (/^(\/verified|verified|active|verified ids)$/i.test(text)) return { action: "LIST_IDS", filter: "verified" };
+  if (/^(\/kharab|❌\s*kharab|unverified|bad|kharab|unverified ids)$/i.test(text)) return { action: "LIST_IDS", filter: "unverified" };
+  if (/^(\/sold|🤝\s*sold|shared|sold|sold ids|shared ids)$/i.test(text)) return { action: "LIST_IDS", filter: "shared" };
   if (/^(given|friends|dost)$/i.test(text)) return { action: "LIST_IDS", filter: "given" };
-  if (/^(free adhar|free aadhar|free|adhar)$/i.test(text)) return { action: "LIST_IDS", filter: "free_adhar" };
-  if (/^(personal|personal list|personal ids|prnsl)$/i.test(text)) return { action: "LIST_IDS", filter: "personal" };
+  if (/^(\/freeadhar|🆓\s*free\s*adhar|free adhar|free aadhar|free|adhar)$/i.test(text)) return { action: "LIST_IDS", filter: "free_adhar" };
+  if (/^(\/personal|👤\s*personal|personal|personal list|personal ids|prnsl)$/i.test(text)) return { action: "LIST_IDS", filter: "personal" };
   if (/^(expiring|expiry|khatam)$/i.test(text)) return { action: "LIST_IDS", filter: "expiring" };
   if (/^(all ids|sab id|list)$/i.test(text)) return { action: "LIST_IDS", filter: "all" };
-  if (/^(excel|backup|csv|excel bhejo|export)$/i.test(text)) return { action: "EXPORT_CSV" };
-  if (/^(udhaar|ledger|paise|hisaab|baaki)$/i.test(text)) return { action: "LEDGER_SUMMARY", person: null };
+  if (/^(\/excel|excel|backup|csv|excel bhejo|export)$/i.test(text)) return { action: "EXPORT_CSV" };
+  if (/^(\/udhaar|udhaar|ledger|paise|hisaab|baaki)$/i.test(text)) return { action: "LEDGER_SUMMARY", person: null };
 
   const delMatch = text.match(/^(?:del|delete)\s*#?(\d+)$/i);
   if (delMatch) return { action: "DELETE_ID", id: Number(delMatch[1]) };
@@ -423,17 +516,17 @@ ACTION: GET_NEXT_ID
 
 2. Save 1 or more IDs:
 ACTION: ADD_BULK
-CATEGORY: <free_adhar/personal/supplier>
-SUPPLIER: <FREE ADHAR or Personal or supplier name>
+CATEGORY: <free_adhar/personal/reverified/supplier>
+SUPPLIER: <FREE ADHAR or Personal or Reverified or supplier name>
 DAYS: <number or 0>
 ITEMS:
-<user1> | <pass1> | <email or NONE> | <phone or NONE>
+<user1> | <pass1> | <email or NONE> | <phone or NONE> | <verified or reverified>
 
 3. Search IDs by phone number, first 4 digits, email, or username:
 ACTION: SEARCH_ID
 QUERY: <digits or email or username>
 
-4. Move IDs to Personal or Stock:
+4. Move IDs to Personal or Free Adhar:
 ACTION: MOVE_CATEGORY
 IDS: <1 or 1,2>
 CATEGORY: <personal or free_adhar>
@@ -445,15 +538,15 @@ BUYER: <buyer name or Sold>
 DAYS: <guarantee days number or 0>
 PRICE: <amount number or 0>
 
-6. Give ID casually to friend ("aise hi de di", "trial"):
+6. Give ID casually to friend:
 ACTION: GIVE_ID
 ID: <id>
 FRIEND: <friend name or Friend>
 
-7. Mark verified/unverified:
+7. Mark verified / reverified / unverified:
 ACTION: UPDATE_STATUS
 IDS: <1 or 1,2>
-STATUS: <verified or unverified>
+STATUS: <verified or reverified or unverified>
 
 8. One ID details:
 ACTION: GET_ID
@@ -461,7 +554,7 @@ ID: <id>
 
 9. List IDs:
 ACTION: LIST_IDS
-FILTER: <all/stock/verified/unverified/shared/given/free_adhar/personal/expiring/expired>
+FILTER: <all/stock/verified/reverified/unverified/shared/given/free_adhar/personal/expiring/expired>
 SUPPLIER: <name or NONE>
 
 10. Supplier stats:
@@ -544,7 +637,7 @@ function parseTextBrainOutput(rawText) {
 
   if (/ACTION:\s*ADD_BULK/i.test(clean)) {
     const category = clean.match(/CATEGORY:\s*(\w+)/i)?.[1]?.toLowerCase() || "supplier";
-    const supplier = clean.match(/SUPPLIER:\s*([^\n]+)/i)?.[1]?.trim() || (category === "free_adhar" ? "FREE ADHAR" : category === "personal" ? "Personal" : "Self");
+    const supplier = clean.match(/SUPPLIER:\s*([^\n]+)/i)?.[1]?.trim() || (category === "free_adhar" ? "FREE ADHAR" : category === "personal" ? "Personal" : category === "reverified" ? "Reverified" : "Self");
     const days = Number(clean.match(/DAYS:\s*(\d+)/i)?.[1]) || 0;
     const itemsPart = clean.split(/ITEMS:/i)[1] || "";
     const items = [];
@@ -557,7 +650,8 @@ function parseTextBrainOutput(rawText) {
       const p = parts[1] || "";
       const em = parts[2] && !/^NONE$/i.test(parts[2]) ? parts[2] : null;
       const ph = parts[3] && !/^NONE$/i.test(parts[3]) ? parts[3].replace(/\D/g, "") : null;
-      if (u && p && !/^</.test(u)) items.push({ username: u, password: p, email: em, phone: ph, category, supplier });
+      const st = parts[4] && /rev/i.test(parts[4]) ? "reverified" : (category === "reverified" ? "reverified" : "verified");
+      if (u && p && !/^</.test(u)) items.push({ username: u, password: p, email: em, phone: ph, category, supplier, status: st, upsertReverify: st === "reverified" });
     }
     if (items.length > 0) return { action: "ADD_BULK", supplier, category, guarantee_days: days, items };
   }
@@ -589,8 +683,8 @@ function parseTextBrainOutput(rawText) {
 
   if (/ACTION:\s*UPDATE_STATUS/i.test(clean)) {
     const ids = (clean.match(/IDS?:\s*([^\n]+)/i)?.[1] || "").match(/\d+/g)?.map(Number) || [];
-    const status = clean.match(/STATUS:\s*(verified|unverified)/i)?.[1] || "unverified";
-    if (ids.length) return { action: "UPDATE_STATUS", ids, status };
+    const stRaw = clean.match(/STATUS:\s*(reverified|verified|unverified)/i)?.[1]?.toLowerCase() || "unverified";
+    if (ids.length) return { action: "UPDATE_STATUS", ids, status: stRaw };
   }
 
   if (/ACTION:\s*LEDGER_ADD/i.test(clean)) {
@@ -648,11 +742,13 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
   switch (intent.action) {
     case "GET_NEXT_ID": {
       const row = await env.DB.prepare(
-        "SELECT * FROM accounts WHERE status = 'verified' AND shared_with IS NULL AND category NOT IN ('personal', 'given') ORDER BY id ASC LIMIT 1"
+        "SELECT * FROM accounts WHERE status = 'verified' AND shared_with IS NULL AND category NOT IN ('personal', 'given', 'reverified') ORDER BY id ASC LIMIT 1"
       ).first();
 
       if (!row) {
-        return sendTelegram(chatId, "📭 <b>Stock Khali Hai Bhai!</b>\nKoi fresh available ID nahi bachi (Personal aur Sold IDs safe alag rakhi hain).", env, [[{ text: "🏠 Dashboard", callback_data: "dash:main" }]]);
+        return sendTelegram(chatId, "📭 <b>Fresh Stock Khali Hai Bhai!</b>\nPersonal, Reverified aur Sold IDs alag safe rakhi hain.", env, [
+          [{ text: "🔁 Reverified Dekho", callback_data: "list:reverified" }, { text: "🏠 Menu", callback_data: "dash:main" }],
+        ]);
       }
 
       const plainPass = await decryptText(row.password_enc, env.ENCRYPTION_KEY);
@@ -679,9 +775,10 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
         ],
         [
           { text: "👤 Personal", callback_data: `pers:${row.id}` },
+          { text: "🔁 Reverify", callback_data: `rev:${row.id}` },
           { text: "❌ Kharab", callback_data: `unv:${row.id}` },
-          { text: "➡️ Next", callback_data: "next:id" },
         ],
+        [{ text: "➡️ Next ID", callback_data: "next:id" }, { text: "🏠 Menu", callback_data: "dash:main" }],
       ];
 
       return sendTelegram(chatId, msg, env, buttons);
@@ -692,23 +789,42 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
       const days = sell ? sell.days : (Number(intent.guarantee_days) || 0);
       const endAt = days > 0 ? now + Math.round(days * 86400000) : null;
 
-      const encList = await Promise.all(intent.items.map((it) => encryptText(it.password, env.ENCRYPTION_KEY)));
-      const stmts = intent.items.map((it, idx) => {
+      const saved = [];
+      for (const it of intent.items) {
+        const encPass = await encryptText(it.password, env.ENCRYPTION_KEY);
+        const st = it.status || "verified";
         const supp = (it.supplier || intent.supplier || "Self").trim();
         const cat = it.category || intent.category || "supplier";
         const supG = !sell && days > 0 ? endAt : null;
 
-        return env.DB.prepare(
-          `INSERT INTO accounts (username, password_enc, supplier, status, guarantee_days, created_at, guarantee_end_at, email, phone, category, supplier_guarantee_end_at, shared_with, shared_at)
-           VALUES (?, ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          it.username, encList[idx], supp, days, now, endAt, it.email || null, it.phone || null, cat, supG,
-          sell ? sell.buyer : null, sell ? now : null
-        );
-      });
+        // Smart Reverified Upsert: Agar username pehle se hai & reverified aaya toh duplicate mat banao!
+        if (it.upsertReverify) {
+          const existing = await findAccount(null, it.username, env);
+          if (existing) {
+            const newCount = (Number(existing.reverify_count) || 0) + 1;
+            await env.DB.prepare(
+              `UPDATE accounts SET password_enc = ?, status = 'reverified', reverify_count = ?, last_reverified_at = ?,
+               email = COALESCE(?, email), phone = COALESCE(?, phone),
+               shared_with = COALESCE(?, shared_with), shared_at = COALESCE(?, shared_at) WHERE id = ?`
+            ).bind(encPass, newCount, now, it.email || null, it.phone || null, sell ? sell.buyer : null, sell ? now : null, existing.id).run();
 
-      const batchRes = await env.DB.batch(stmts);
-      const saved = intent.items.map((it, idx) => ({ id: batchRes[idx]?.meta?.last_row_id, ...it }));
+            saved.push({ ...existing, ...it, id: existing.id, status: "reverified", reverify_count: newCount, updated: true });
+            continue;
+          }
+        }
+
+        const revCount = st === "reverified" ? 1 : 0;
+        const revAt = st === "reverified" ? now : null;
+        const res = await env.DB.prepare(
+          `INSERT INTO accounts (username, password_enc, supplier, status, guarantee_days, created_at, guarantee_end_at, email, phone, category, supplier_guarantee_end_at, shared_with, shared_at, reverify_count, last_reverified_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          it.username, encPass, supp, st, days, now, endAt, it.email || null, it.phone || null, cat, supG,
+          sell ? sell.buyer : null, sell ? now : null, revCount, revAt
+        ).run();
+
+        saved.push({ id: res.meta?.last_row_id, ...it, status: st, reverify_count: revCount, updated: false });
+      }
 
       if (sell && sell.price > 0) {
         bgTasks.push(env.DB.prepare("INSERT INTO ledger (person, delta, note, created_at) VALUES (?, ?, ?, ?)")
@@ -717,35 +833,39 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
 
       if (saved.length === 1) {
         const s = saved[0];
-        const badge = categoryBadge(s.category, s.supplier);
+        const isRev = s.status === "reverified";
+        const badge = isRev ? `🔁 Reverified (${s.reverify_count || 1}x)` : categoryBadge(s.category, s.supplier);
         const copyParts = [`Username: ${s.username}`, `Password: ${s.password}`];
         if (s.email) copyParts.push(`Email: ${s.email}`);
         if (s.phone) copyParts.push(`Mobile: ${s.phone}`);
 
-        const lines = sell
-          ? [
-              `🤝 <b>ID #${s.id} Instant Sold!</b> -> <b>${escapeHtml(sell.buyer)}</b> (${badge})`,
-              days > 0 ? `⏳ Buyer Guarantee: <b>${days}d</b> (${formatIST(endAt)})` : "",
-              sell.price > 0 ? `💰 ₹${sell.price} udhaar mein add!` : "",
-              `<code>${escapeHtml(copyParts.join("\n"))}</code>`,
-            ].filter(Boolean)
-          : [
-              `✅ <b>ID #${s.id} Saved!</b> (${badge})`,
-              `🔐 <code>${escapeHtml(s.username)}</code> / <code>${escapeHtml(s.password)}</code>`,
-              s.email ? `📧 <code>${escapeHtml(s.email)}</code>` : "",
-              s.phone ? `📱 <code>${escapeHtml(s.phone)}</code>` : "",
-              days > 0 ? `⏳ End: ${formatIST(endAt)} (${days}d)` : "",
-            ].filter(Boolean);
+        const header = sell
+          ? `🤝 <b>ID #${s.id} Instant Sold!</b> -> <b>${escapeHtml(sell.buyer)}</b> (${badge})`
+          : s.updated
+          ? `🔁 <b>ID #${s.id} Reverified Updated!</b> (${s.reverify_count}x)`
+          : isRev
+          ? `🔁 <b>ID #${s.id} Reverified Saved!</b> (${s.reverify_count}x)`
+          : `✅ <b>ID #${s.id} Saved!</b> (${badge})`;
+
+        const lines = [
+          header,
+          `🔐 <code>${escapeHtml(s.username)}</code> / <code>${escapeHtml(s.password)}</code>`,
+          s.email ? `📧 <code>${escapeHtml(s.email)}</code>` : "",
+          s.phone ? `📱 <code>${escapeHtml(s.phone)}</code>` : "",
+          days > 0 ? `⏳ End: ${formatIST(endAt)} (${days}d)` : "",
+          sell && sell.price > 0 ? `💰 ₹${sell.price} udhaar mein add!` : "",
+        ].filter(Boolean);
 
         const buttons = sell
-          ? [[{ text: "❌ Kharab", callback_data: `unv:${s.id}` }, { text: "🏠 Dashboard", callback_data: "dash:main" }]]
+          ? [[{ text: "🔁 Reverify", callback_data: `rev:${s.id}` }, { text: "❌ Kharab", callback_data: `unv:${s.id}` }, { text: "🏠 Menu", callback_data: "dash:main" }]]
           : [
               [
+                { text: "🔁 Reverify", callback_data: `rev:${s.id}` },
                 s.category !== "personal" ? { text: "👤 Personal", callback_data: `pers:${s.id}` } : null,
                 { text: "💰 Sold 7d", callback_data: `sold7:${s.id}` },
-                { text: "🎁 Friend", callback_data: `give:${s.id}` },
               ].filter(Boolean),
               [
+                { text: "🎁 Friend", callback_data: `give:${s.id}` },
                 { text: "📋 Copy", callback_data: `copy:${s.id}` },
                 { text: "❌ Kharab", callback_data: `unv:${s.id}` },
                 { text: "🗑️ Del", callback_data: `del:${s.id}` },
@@ -753,18 +873,18 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
             ];
 
         await sendTelegram(chatId, lines.join("\n"), env, buttons);
-        if (userText) queueHistorySave(userText, `[Saved ID #${s.id} (${badge})]`, env, bgTasks);
+        if (userText) queueHistorySave(userText, `[Saved/Updated ID #${s.id} (${badge})]`, env, bgTasks);
       } else {
         const firstId = saved[0].id;
         const lastId = saved[saved.length - 1].id;
-        const badge = categoryBadge(saved[0].category, saved[0].supplier);
+        const badge = saved[0].status === "reverified" ? "🔁 Reverified" : categoryBadge(saved[0].category, saved[0].supplier);
         const lines = [
           `✅ <b>${saved.length} IDs ${sell ? `Instant Sold (${escapeHtml(sell.buyer)})` : "Saved"}!</b> (${badge}${days > 0 ? ` | ${days}d` : ""})\n`,
-          ...saved.map((s) => `<b>#${s.id}</b> <code>${escapeHtml(s.username)}</code> / <code>${escapeHtml(s.password)}</code>${s.phone ? ` | 📱 ${escapeHtml(s.phone)}` : ""}`),
+          ...saved.map((s) => `<b>#${s.id}</b> ${s.status === "reverified" ? `🔁(${s.reverify_count}x)` : ""} <code>${escapeHtml(s.username)}</code> / <code>${escapeHtml(s.password)}</code>`),
         ];
-        const buttons = [[{ text: "📋 Sab Copy Box", callback_data: `copybulk:${firstId}-${lastId}` }, { text: "🏠 Dashboard", callback_data: "dash:main" }]];
+        const buttons = [[{ text: "📋 Sab Copy Box", callback_data: `copybulk:${firstId}-${lastId}` }, { text: "🏠 Menu", callback_data: "dash:main" }]];
         await sendTelegram(chatId, lines.join("\n").slice(0, 4000), env, buttons);
-        if (userText) queueHistorySave(userText, `[Saved ${saved.length} IDs #${firstId}-#${lastId}]`, env, bgTasks);
+        if (userText) queueHistorySave(userText, `[Saved ${saved.length} IDs]`, env, bgTasks);
       }
       return;
     }
@@ -784,7 +904,7 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
       const lines = [`🔍 <b>Search "${escapeHtml(q)}" — ${results.length} ID mili:</b>\n`];
 
       results.forEach((r, i) => {
-        const icon = r.status === "verified" ? "✅" : "❌";
+        const icon = statusIcon(r.status, r.reverify_count);
         const badge = categoryBadge(r.category, r.supplier);
         const soldTag = r.shared_with
           ? ` | 🤝 ${escapeHtml(r.shared_with)}${r.guarantee_end_at ? (r.guarantee_end_at > now ? ` (⏳ ${timeLeft(r.guarantee_end_at, now)})` : " (🔴 Exp)") : ""}`
@@ -799,13 +919,19 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
       });
 
       const buttons = results.length === 1
-        ? [[
-            results[0].category !== "personal" ? { text: "👤 Personal", callback_data: `pers:${results[0].id}` } : null,
-            { text: "💰 Sold 7d", callback_data: `sold7:${results[0].id}` },
-            { text: "📋 Copy", callback_data: `copy:${results[0].id}` },
-            results[0].status === "verified" ? { text: "❌ Kharab", callback_data: `unv:${results[0].id}` } : { text: "✅ Verify", callback_data: `ver:${results[0].id}` },
-          ].filter(Boolean)]
-        : [[{ text: "🏠 Dashboard", callback_data: "dash:main" }]];
+        ? [
+            [
+              { text: "🔁 Reverify", callback_data: `rev:${results[0].id}` },
+              results[0].category !== "personal" ? { text: "👤 Personal", callback_data: `pers:${results[0].id}` } : null,
+              { text: "💰 Sold 7d", callback_data: `sold7:${results[0].id}` },
+            ].filter(Boolean),
+            [
+              { text: "📋 Copy", callback_data: `copy:${results[0].id}` },
+              results[0].status === "unverified" ? { text: "✅ Verify", callback_data: `ver:${results[0].id}` } : { text: "❌ Kharab", callback_data: `unv:${results[0].id}` },
+              { text: "🏠 Menu", callback_data: "dash:main" },
+            ],
+          ]
+        : [[{ text: "🏠 Menu", callback_data: "dash:main" }]];
 
       return sendTelegram(chatId, lines.join("\n\n").slice(0, 4000), env, buttons);
     }
@@ -874,34 +1000,41 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
 
     case "UPDATE_STATUS": {
       const ids = intent.ids || [];
-      const newStatus = intent.status === "unverified" ? "unverified" : "verified";
+      const newStatus = intent.status === "reverified" ? "reverified" : (intent.status === "unverified" ? "unverified" : "verified");
       const rows = await Promise.all(ids.map((id) => findAccount(id, null, env)));
 
       const updateStmts = [];
       const msgs = [];
       rows.forEach((row, idx) => {
         if (!row) { msgs.push(`❌ ID #${ids[idx]} nahi mili.`); return; }
-        updateStmts.push(env.DB.prepare("UPDATE accounts SET status = ? WHERE id = ?").bind(newStatus, row.id));
-        let line = newStatus === "unverified"
-          ? `⚠️ <b>#${row.id}</b> (<code>${escapeHtml(row.username)}</code>) <b>Unverified</b>!`
-          : `✅ <b>#${row.id}</b> (<code>${escapeHtml(row.username)}</code>) <b>Verified</b>!`;
 
-        if (newStatus === "unverified") {
-          if (row.shared_with && row.guarantee_end_at) {
-            line += row.guarantee_end_at > now
-              ? `\n   🤝 Buyer (<b>${escapeHtml(row.shared_with)}</b>) ki <b>${timeLeft(row.guarantee_end_at, now)}</b> guarantee baaki hai.`
-              : `\n   🤝 Buyer (<b>${escapeHtml(row.shared_with)}</b>) guarantee expire ho chuki.`;
+        if (newStatus === "reverified") {
+          const newCount = (Number(row.reverify_count) || 0) + 1;
+          updateStmts.push(env.DB.prepare("UPDATE accounts SET status = 'reverified', reverify_count = ?, last_reverified_at = ? WHERE id = ?").bind(newCount, now, row.id));
+          msgs.push(`🔁 <b>#${row.id}</b> (<code>${escapeHtml(row.username)}</code>) <b>Reverified (${newCount}x)</b>! ☑️`);
+        } else {
+          updateStmts.push(env.DB.prepare("UPDATE accounts SET status = ? WHERE id = ?").bind(newStatus, row.id));
+          let line = newStatus === "unverified"
+            ? `⚠️ <b>#${row.id}</b> (<code>${escapeHtml(row.username)}</code>) <b>Unverified</b>!`
+            : `✅ <b>#${row.id}</b> (<code>${escapeHtml(row.username)}</code>) <b>Verified</b>!`;
+
+          if (newStatus === "unverified") {
+            if (row.shared_with && row.guarantee_end_at) {
+              line += row.guarantee_end_at > now
+                ? `\n   🤝 Buyer (<b>${escapeHtml(row.shared_with)}</b>) ki <b>${timeLeft(row.guarantee_end_at, now)}</b> guarantee baaki.`
+                : `\n   🤝 Buyer (<b>${escapeHtml(row.shared_with)}</b>) guarantee expire.`;
+            }
+            const supG = row.supplier_guarantee_end_at || (!row.shared_with ? row.guarantee_end_at : null);
+            if (supG) {
+              line += supG > now
+                ? `\n   💡 <b>${escapeHtml(row.supplier)}</b> se tumhari <b>${timeLeft(supG, now)}</b> replacement baaki hai — maang lo!`
+                : `\n   🔴 Supplier (<b>${escapeHtml(row.supplier)}</b>) guarantee expire.`;
+            } else if (row.category === "free_adhar") {
+              line += `\n   ℹ️ FREE ADHAR ID (no supplier).`;
+            }
           }
-          const supG = row.supplier_guarantee_end_at || (!row.shared_with ? row.guarantee_end_at : null);
-          if (supG) {
-            line += supG > now
-              ? `\n   💡 <b>${escapeHtml(row.supplier)}</b> se tumhari <b>${timeLeft(supG, now)}</b> replacement baaki hai — maang lo!`
-              : `\n   🔴 Supplier (<b>${escapeHtml(row.supplier)}</b>) guarantee expire.`;
-          } else if (row.category === "free_adhar") {
-            line += `\n   ℹ️ FREE ADHAR ID (no supplier).`;
-          }
+          msgs.push(line);
         }
-        msgs.push(line);
       });
 
       if (updateStmts.length) bgTasks.push(env.DB.batch(updateStmts));
@@ -961,12 +1094,12 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
 
       const csvEsc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
       const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-      const rows = [["ID", "Username", "Password", "Email", "Phone", "Category", "Supplier", "Status", "Buyer Days", "Buyer Guarantee End", "Supplier Guarantee End", "Sold/Given To", "Given Time"].map(csvEsc).join(",")];
+      const rows = [["ID", "Username", "Password", "Email", "Phone", "Category", "Supplier", "Status", "Reverify Count", "Buyer Days", "Buyer Guarantee End", "Supplier Guarantee End", "Sold/Given To", "Given Time"].map(csvEsc).join(",")];
 
       results.forEach((r, i) => {
         const supG = r.supplier_guarantee_end_at || (!r.shared_with ? r.guarantee_end_at : null);
         rows.push([
-          r.id, r.username, passes[i], r.email || "", r.phone || "", r.category || "supplier", r.supplier, r.status, r.guarantee_days,
+          r.id, r.username, passes[i], r.email || "", r.phone || "", r.category || "supplier", r.supplier, r.status, r.reverify_count || 0, r.guarantee_days,
           r.shared_with && r.guarantee_end_at ? formatIST(r.guarantee_end_at) : "None",
           supG ? formatIST(supG) : "None", r.shared_with || "No", r.shared_at ? formatIST(r.shared_at) : "",
         ].map(csvEsc).join(","));
@@ -980,7 +1113,7 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
       if (!row) return sendTelegram(chatId, "❌ Yeh ID nahi mili bhai.", env);
 
       const plainPass = await decryptText(row.password_enc, env.ENCRYPTION_KEY);
-      const icon = row.status === "verified" ? "✅" : "❌";
+      const icon = statusIcon(row.status, row.reverify_count);
       const badge = categoryBadge(row.category, row.supplier);
       const gText = row.guarantee_end_at ? (row.guarantee_end_at > now ? `⏳ ${timeLeft(row.guarantee_end_at, now)}` : `🔴 Expired`) : "No G.";
 
@@ -995,13 +1128,14 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
 
       const buttons = [
         [
+          { text: "🔁 Reverify", callback_data: `rev:${row.id}` },
           row.category !== "personal" ? { text: "👤 Personal", callback_data: `pers:${row.id}` } : null,
           { text: "💰 Sold 7d", callback_data: `sold7:${row.id}` },
-          { text: "🎁 Friend", callback_data: `give:${row.id}` },
         ].filter(Boolean),
         [
+          { text: "🎁 Friend", callback_data: `give:${row.id}` },
           { text: "📋 Copy", callback_data: `copy:${row.id}` },
-          row.status === "verified" ? { text: "❌ Kharab", callback_data: `unv:${row.id}` } : { text: "✅ Verify", callback_data: `ver:${row.id}` },
+          row.status === "unverified" ? { text: "✅ Verify", callback_data: `ver:${row.id}` } : { text: "❌ Kharab", callback_data: `unv:${row.id}` },
           { text: "🗑️ Del", callback_data: `del:${row.id}` },
         ],
       ];
@@ -1013,7 +1147,8 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
       const params = [];
 
       if (intent.supplier) { query += " AND LOWER(supplier) LIKE ?"; params.push(`%${intent.supplier.toLowerCase()}%`); }
-      if (intent.filter === "stock") query += " AND status = 'verified' AND shared_with IS NULL AND category NOT IN ('personal', 'given')";
+      if (intent.filter === "stock") query += " AND status = 'verified' AND shared_with IS NULL AND category NOT IN ('personal', 'given', 'reverified')";
+      else if (intent.filter === "reverified") query += " AND status = 'reverified'";
       else if (intent.filter === "verified") query += " AND status = 'verified'";
       else if (intent.filter === "unverified") query += " AND status = 'unverified'";
       else if (intent.filter === "shared") query += " AND shared_with IS NOT NULL AND category != 'given'";
@@ -1025,12 +1160,12 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
 
       query += " ORDER BY id DESC LIMIT 20";
       const { results } = await env.DB.prepare(query).bind(...params).all();
-      if (!results.length) return sendTelegram(chatId, "📭 Is list mein koi ID nahi mili.", env);
+      if (!results.length) return sendTelegram(chatId, "📭 Is list mein koi ID nahi mili.", env, [[{ text: "🏠 Main Menu", callback_data: "dash:main" }]]);
 
       const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
       const lines = [`📋 <b>List (${escapeHtml(intent.supplier || intent.filter || "All")}) — ${results.length}:</b>\n`];
       results.forEach((r, i) => {
-        const icon = r.status === "verified" ? "✅" : "❌";
+        const icon = statusIcon(r.status, r.reverify_count);
         const gInfo = r.guarantee_end_at ? (r.guarantee_end_at > now ? `⏳ ${timeLeft(r.guarantee_end_at, now)}` : `🔴 Exp`) : "";
         const extra = [categoryBadge(r.category, r.supplier), gInfo, r.shared_with ? `🤝 ${escapeHtml(r.shared_with)}` : ""].filter(Boolean).join(" | ");
         const contact = [r.email ? `📧 <code>${escapeHtml(r.email)}</code>` : "", r.phone ? `📱 <code>${escapeHtml(r.phone)}</code>` : ""].filter(Boolean).join(" | ");
@@ -1051,20 +1186,24 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
 
         const total = results.length;
         const ver = results.filter((r) => r.status === "verified").length;
+        const rev = results.filter((r) => r.status === "reverified").length;
         const activeG = results.filter((r) => (r.supplier_guarantee_end_at || r.guarantee_end_at) > now).length;
         const shared = results.filter((r) => r.shared_with).length;
-        return sendTelegram(chatId, `📊 <b>${escapeHtml(results[0].supplier)}:</b> Total <b>${total}</b> | ✅ ${ver} | ❌ ${total - ver} | 🤝 ${shared} | 🛡️ ${activeG}`, env);
+        return sendTelegram(chatId, `📊 <b>${escapeHtml(results[0].supplier)}:</b> Total <b>${total}</b> | ✅ ${ver} | 🔁 ${rev} | ❌ ${total - ver - rev} | 🤝 ${shared} | 🛡️ ${activeG}`, env);
       }
 
       const { results } = await env.DB.prepare(
-        `SELECT supplier, COUNT(*) as total, SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) as verified,
-         SUM(CASE WHEN status = 'unverified' THEN 1 ELSE 0 END) as unverified FROM accounts GROUP BY LOWER(supplier) ORDER BY total DESC`
+        `SELECT supplier, COUNT(*) as total,
+         SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) as verified,
+         SUM(CASE WHEN status = 'reverified' THEN 1 ELSE 0 END) as reverified,
+         SUM(CASE WHEN status = 'unverified' THEN 1 ELSE 0 END) as unverified
+         FROM accounts GROUP BY LOWER(supplier) ORDER BY total DESC`
       ).all();
       if (!results.length) return sendTelegram(chatId, "📭 Database khali hai.", env);
 
       const lines = ["📊 <b>Suppliers & Pools:</b>"];
-      for (const s of results) lines.push(`👤 <b>${escapeHtml(s.supplier)}</b>: ${s.total} (✅ ${s.verified} | ❌ ${s.unverified})`);
-      return sendTelegram(chatId, lines.join("\n"), env);
+      for (const s of results) lines.push(`👤 <b>${escapeHtml(s.supplier)}</b>: ${s.total} (✅ ${s.verified} | 🔁 ${s.reverified} | ❌ ${s.unverified})`);
+      return sendTelegram(chatId, lines.join("\n"), env, [[{ text: "⬅️ Back", callback_data: "tools:main" }]]);
     }
 
     case "DELETE_ID": {
@@ -1078,7 +1217,7 @@ async function executeIntent(intent, chatId, env, userText, bgTasks = []) {
   }
 }
 
-// ===================== DASHBOARD & MORNING CRON =====================
+// ===================== MENUS & MORNING CRON =====================
 async function buildDashboard(env) {
   const now = Date.now();
   const next48h = now + 48 * 3600000;
@@ -1090,7 +1229,8 @@ async function buildDashboard(env) {
 
   const results = accRes?.results || [];
   const total = results.length;
-  const stock = results.filter((r) => r.status === "verified" && !r.shared_with && r.category !== "personal" && r.category !== "given").length;
+  const stock = results.filter((r) => r.status === "verified" && !r.shared_with && r.category !== "personal" && r.category !== "given" && r.category !== "reverified").length;
+  const rev = results.filter((r) => r.status === "reverified").length;
   const personal = results.filter((r) => r.category === "personal" && !r.shared_with).length;
   const freeAdhar = results.filter((r) => r.category === "free_adhar" && !r.shared_with).length;
   const sold = results.filter((r) => r.shared_with && r.category !== "given").length;
@@ -1100,24 +1240,50 @@ async function buildDashboard(env) {
   const totalLena = Number(lenaRes?.results?.[0]?.t || 0);
 
   let msg = [
-    `📋 <b>JarviisX Pro Dashboard</b> (${formatIST(now)})`,
-    `🟢 Stock: <b>${stock}</b> | 👤 Personal: <b>${personal}</b> | 🆓 Free Adhar: <b>${freeAdhar}</b>`,
-    `🤝 Sold: <b>${sold}</b> | 🎁 Friend: <b>${given}</b> | ❌ Kharab: <b>${unv}</b> (Total: ${total})`,
-    totalLena > 0 ? `💰 Market Udhaar Lena: <b>₹${totalLena}</b>` : "",
-  ].filter(Boolean).join("\n");
+    `📋 <b>JarviisX Control Menu</b> (${formatIST(now)})`,
+    `────────────────────`,
+    `🟢 Fresh Stock: <b>${stock}</b>  |  🔁 Reverified: <b>${rev}</b>`,
+    `👤 Personal: <b>${personal}</b>  |  🆓 Free Adhar: <b>${freeAdhar}</b>`,
+    `🤝 Sold: <b>${sold}</b>  |  🎁 Friend: <b>${given}</b>  |  ❌ Kharab: <b>${unv}</b>`,
+    `📦 Total IDs: <b>${total}</b>${totalLena > 0 ? `  |  💰 Udhaar: <b>₹${totalLena}</b>` : ""}`,
+  ].join("\n");
 
   if (expiring.length > 0) {
     msg += `\n\n⏰ <b>Expiring Soon:</b>`;
-    for (const r of expiring.slice(0, 5)) msg += `\n⚠️ #${r.id} (${escapeHtml(r.shared_with || r.supplier)}) — <b>${timeLeft(r.guarantee_end_at, now)}</b>`;
+    for (const r of expiring.slice(0, 4)) msg += `\n⚠️ #${r.id} (${escapeHtml(r.shared_with || r.supplier)}) — <b>${timeLeft(r.guarantee_end_at, now)}</b>`;
   }
 
   const buttons = [
-    [{ text: "⚡ Next ID Do", callback_data: "next:id" }, { text: "🟢 Stock", callback_data: "list:stock" }],
-    [{ text: "🆓 Free Adhar", callback_data: "list:free_adhar" }, { text: "👤 Personal", callback_data: "list:personal" }, { text: "🤝 Sold", callback_data: "list:shared" }],
-    [{ text: "🎁 Friend", callback_data: "list:given" }, { text: "❌ Kharab", callback_data: "list:unverified" }, { text: "⏰ Expiring", callback_data: "list:expiring" }],
-    [{ text: "📊 Suppliers", callback_data: "stats:all" }, { text: "💰 Udhaar", callback_data: "ledger:all" }, { text: "📥 Excel", callback_data: "excel:all" }],
+    [{ text: "⚡ Next ID Do", callback_data: "next:id" }, { text: `🟢 Stock (${stock})`, callback_data: "list:stock" }],
+    [{ text: `🔁 Reverified (${rev})`, callback_data: "list:reverified" }, { text: `👤 Personal (${personal})`, callback_data: "list:personal" }],
+    [{ text: `🆓 Free Adhar (${freeAdhar})`, callback_data: "list:free_adhar" }, { text: `🤝 Sold (${sold})`, callback_data: "list:shared" }],
+    [{ text: `❌ Kharab (${unv})`, callback_data: "list:unverified" }, { text: "⚙️ Tools & Hisaab", callback_data: "tools:main" }],
   ];
   return { msg, buttons };
+}
+
+function buildToolsMenu() {
+  const msg = `⚙️ <b>Tools, Hisaab & Backup Menu</b>\n\nKisi bhi option par tap karo:`;
+  const buttons = [
+    [{ text: "🎁 Friend List", callback_data: "list:given" }, { text: "⏰ Expiring (48h)", callback_data: "list:expiring" }],
+    [{ text: "📊 Suppliers Record", callback_data: "stats:all" }, { text: "💰 Udhaar Ledger", callback_data: "ledger:all" }],
+    [{ text: "📥 Excel (.csv) Backup", callback_data: "excel:all" }, { text: "❓ Guide / Help", callback_data: "help:main" }],
+    [{ text: "🧹 Clear AI Memory", callback_data: "clearmem:yes" }, { text: "⬅️ Main Menu", callback_data: "dash:main" }],
+  ];
+  return { msg, buttons };
+}
+
+function buildHelpGuide() {
+  return [
+    `📖 <b>JarviisX Quick Guide</b>\n`,
+    `1️⃣ <b>Reverified Save/Update:</b>\n<code>imranmaliik\nImran@1720 &gt;&gt; Reverified ☑️</code>`,
+    `2️⃣ <b>4-Line Free Adhar Save:</b>\n<code>USER\nPASS\nMAIL\n9129641224 FREE ADHAR</code>`,
+    `3️⃣ <b>Instant Sell:</b> Paste ke niche likho <code>sell Aman 7</code>`,
+    `4️⃣ <b>Search (4-Digit / Mail):</b> Sirf <code>9129</code> ya email bhejo`,
+    `5️⃣ <b>Quick Commands:</b> <code>next</code> | <code>rev 5</code> | <code>unv 5</code> | <code>personal 5</code> | <code>del 5</code>`,
+    `6️⃣ <b>Udhaar:</b> <i>"Aman par 500 baaki"</i> / <i>"Aman ne 200 diye"</i>`,
+    `7️⃣ <b>Voice Note:</b> Mic dabakar kuch bhi bolo!`,
+  ].join("\n\n");
 }
 
 async function runMorningAlert(env) {
@@ -1133,12 +1299,62 @@ async function runMorningAlert(env) {
   }
 }
 
-// ===================== HELPERS & SECURITY =====================
+// ===================== HELPERS & TELEGRAM UI =====================
+function statusIcon(status, revCount) {
+  if (status === "reverified") return `🔁(${revCount || 1}x)`;
+  if (status === "unverified") return "❌";
+  return "✅";
+}
+
 function categoryBadge(cat, supplier) {
   if (cat === "free_adhar") return "🆓 FREE ADHAR";
   if (cat === "personal") return "👤 Personal";
   if (cat === "given") return "🎁 Friend";
+  if (cat === "reverified") return "🔁 Reverify Pool";
   return escapeHtml(supplier || "Self");
+}
+
+function sendBottomKeyboard(chatId, env) {
+  return fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text: "⚡ <b>JarviisX Quick Menu Docked!</b>",
+      parse_mode: "HTML",
+      reply_markup: {
+        keyboard: [
+          ["📊 Menu / Home", "⚡ Next ID", "🟢 Stock"],
+          ["🔁 Reverified", "👤 Personal", "🆓 Free Adhar"],
+          ["🤝 Sold", "❌ Kharab", "⚙️ Tools & Hisaab"],
+        ],
+        resize_keyboard: true,
+        is_persistent: true,
+      },
+    }),
+  });
+}
+
+function registerCommands(env) {
+  return fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/setMyCommands`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      commands: [
+        { command: "menu", description: "📋 Main Control Menu & Bottom Buttons" },
+        { command: "next", description: "⚡ Ek Fresh Stock ID Nikaalo" },
+        { command: "reverified", description: "🔁 Reverified IDs List" },
+        { command: "stock", description: "🟢 Fresh Available Stock" },
+        { command: "personal", description: "👤 Personal IDs List" },
+        { command: "freeadhar", description: "🆓 Free Adhar IDs" },
+        { command: "sold", description: "🤝 Sold IDs List" },
+        { command: "kharab", description: "❌ Unverified / Kharab List" },
+        { command: "udhaar", description: "💰 Paise & Udhaar Hisaab" },
+        { command: "excel", description: "📥 Excel (.csv) Backup" },
+        { command: "help", description: "❓ Quick Guide" },
+      ],
+    }),
+  });
 }
 
 function queueHistorySave(userMsg, botReply, env, bgTasks) {
