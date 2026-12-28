@@ -12,7 +12,7 @@ const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH"];
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX Sellers-Edition (English + M-NO + Sellers Hub) Live!", { status: 200 });
+      return new Response("JarviisX Sellers-AutoDetect (English + M-NO) Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -32,6 +32,18 @@ export default {
     ctx.waitUntil(runMorningAlert(env));
   },
 };
+
+// ===================== SELLER NAME DETECTOR (CASE-INSENSITIVE) =====================
+function detectSellerName(str) {
+  if (!str) return null;
+  const cleaned = str.replace(/[\[\]]/g, " ").replace(/\bby\b/gi, " ").trim();
+  for (const sName of SELLERS_LIST) {
+    if (new RegExp(`\\b${sName}\\b`, "i").test(cleaned)) {
+      return sName;
+    }
+  }
+  return null;
+}
 
 // ===================== ROLE HELPER =====================
 function getRoles(env) {
@@ -145,10 +157,9 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 2. Manual Seller Batch Add Mode (User tapped "➕ ADD ID TO HARDIK")
+    // 2. Manual Seller Batch Add Mode
     const pendingSeller = sellerAddRam.get(fromId);
     if (pendingSeller) {
-      // Agar user koi doosra menu button ya command na dabaye toh batch parse karo
       if (!/^(\/|👤|👥|🟢|🤝|❌|🏷️|📱|📧|⚡)/.test(text)) {
         const parsedBatch = parseManualSellerBatch(text, pendingSeller, isAdmin);
         if (parsedBatch) {
@@ -392,14 +403,12 @@ async function transcribeVoice(fileId, env) {
 
 // ===================== MANUAL SELLER BATCH PARSER =====================
 function parseManualSellerBatch(text, sellerName, isAdmin) {
-  // 1. Pehle 4-line / 2-line smart block check karo aur seller force karo
   const smart = parseSmartBlocks(text, isAdmin);
   if (smart && smart.items?.length) {
     smart.items.forEach((it) => { it.supplier = sellerName; });
     return smart;
   }
 
-  // 2. Flexible manual rows: "user pass [mail] [phone]" or "user | pass" or "user / pass"
   const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const items = [];
   let singleTokens = [];
@@ -438,7 +447,6 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
     }
   }
 
-  // 3. Pair vertical "user \n pass" lines
   if (!items.length && singleTokens.length >= 2 && singleTokens.length % 2 === 0) {
     for (let i = 0; i < singleTokens.length; i += 2) {
       items.push({
@@ -452,7 +460,7 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
   return { action: "ADD_BULK", items, soldDays: 0, fromSellerAdd: sellerName };
 }
 
-// ===================== SMART BLOCK PARSER =====================
+// ===================== SMART BLOCK PARSER (WITH BY <SELLER> AUTO-DETECT!) =====================
 function parseSmartBlocks(text, isAdmin) {
   const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!rawLines.length) return null;
@@ -464,6 +472,7 @@ function parseSmartBlocks(text, isAdmin) {
   const items = [];
   const used = new Set();
 
+  // Pass 1: 4-Line Blocks (User / Pass / Mail / Mobile [BY MANISH | FREE ADHAR])
   if (lines.length >= 4) {
     for (let i = 0; i <= lines.length - 4; i++) {
       if (used.has(i)) continue;
@@ -475,23 +484,22 @@ function parseSmartBlocks(text, isAdmin) {
       const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
       const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(e);
       const isDashEmail = /^(-|—|none|na|no)$/i.test(e);
-      const phoneMatch = m.match(/^(?:\+?91[\s-]?)?(\d{7,12})(?:\s+(.*))?$/);
+      const phoneMatch = m.match(/^(?:\+?91[\s-]?)?(\d{7,12})(?:\s+(.*)|(?=[a-zA-Z])(.*))?$/);
 
       if (uValid && pMatch && (isEmail || isDashEmail) && phoneMatch) {
         used.add(i); used.add(i + 1); used.add(i + 2); used.add(i + 3);
         const p = pMatch[1];
         const inlineTag = (pMatch[2] || "").toLowerCase();
         const phone = phoneMatch[1];
-        let rawTag = (phoneMatch[2] || "").replace(/[\[\]]/g, "").trim();
+        const rawTag = ((phoneMatch[2] || phoneMatch[3] || "")).trim();
 
         let status = "verified";
         if (/^rev/i.test(inlineTag) || /reverify|reverified/i.test(rawTag)) status = "reverified";
         else if (/^unv/i.test(inlineTag)) status = "unverified";
 
-        let supplier = "FREE ADHAR";
-        if (rawTag && !/free\s*a+d+h+a+r+|reverify|reverified/i.test(rawTag)) {
-          supplier = rawTag.toUpperCase();
-        }
+        // Sirf configured SELLERS_LIST mein se hi seller detect karega (capital/small dono!)
+        const matchedSeller = detectSellerName(rawTag);
+        const supplier = matchedSeller || "FREE ADHAR";
 
         items.push({
           username: u, password: p, email: isEmail ? e : null, phone,
@@ -502,23 +510,67 @@ function parseSmartBlocks(text, isAdmin) {
     }
   }
 
+  // Pass 2: 3-Line Blocks without Mail (User / Pass / Phone + BY SELLER  OR  User / Pass / BY SELLER)
+  if (lines.length >= 3) {
+    for (let i = 0; i <= lines.length - 3; i++) {
+      if (used.has(i) || used.has(i + 1) || used.has(i + 2)) continue;
+      const u = lines[i];
+      const pMatch = lines[i + 1].match(/^(\S+)(?:\s*(?:>>|->|—|\|)\s*(reverified|reverify|verified|unverified)\b.*)?$/i);
+      const l3 = lines[i + 2];
+
+      const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
+      const phoneMatch = l3.match(/^(?:\+?91[\s-]?)?(\d{7,12})(?:\s+(.*)|(?=[a-zA-Z])(.*))?$/);
+      const pureSeller = !phoneMatch ? detectSellerName(l3) : null;
+
+      if (uValid && pMatch && (phoneMatch || (pureSeller && /^\s*(?:by\s+)?[a-zA-Z]+\s*$/i.test(l3)))) {
+        used.add(i); used.add(i + 1); used.add(i + 2);
+        const p = pMatch[1];
+        const inlineTag = (pMatch[2] || "").toLowerCase();
+        const phone = phoneMatch ? phoneMatch[1] : null;
+        const rawTag = phoneMatch ? ((phoneMatch[2] || phoneMatch[3] || "")).trim() : l3;
+        const matchedSeller = detectSellerName(rawTag);
+
+        let status = "verified";
+        if (/^rev/i.test(inlineTag) || /reverify|reverified/i.test(rawTag)) status = "reverified";
+        else if (/^unv/i.test(inlineTag)) status = "unverified";
+
+        items.push({
+          username: u, password: p, email: null, phone,
+          supplier: matchedSeller || "FREE ADHAR", status, category: status === "unverified" ? "unverified" : "stock",
+        });
+        i += 2;
+      }
+    }
+  }
+
+  // Pass 3: 2-Line Blocks ("imranmaliik \n Imran@1720 >> Reverified ☑️" or "imranmaliik \n Imran@1720 BY MANISH")
   if (lines.length >= 2) {
     for (let i = 0; i <= lines.length - 2; i++) {
       if (used.has(i) || used.has(i + 1)) continue;
       const u = lines[i];
-      const pMatch = lines[i + 1].match(/^(\S+)\s*(?:>>|->|—|\|)\s*(reverified|reverify|verified|unverified)\b.*$/i) ||
-                     lines[i + 1].match(/^(\S+)\s+(reverified|reverify)\b.*$/i);
+      const l2 = lines[i + 1];
+      const pMatch = l2.match(/^(\S+)\s*(?:>>|->|—|\|)\s*(reverified|reverify|verified|unverified)\b(.*)$/i) ||
+                     l2.match(/^(\S+)\s+(reverified|reverify)\b(.*)$/i) ||
+                     l2.match(/^(\S+)\s+(by\s+[a-zA-Z]+)$/i);
 
       const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
       if (uValid && pMatch) {
-        used.add(i); used.add(i + 1);
-        const stRaw = pMatch[2].toLowerCase();
-        const status = stRaw.startsWith("rev") ? "reverified" : stRaw;
-        items.push({
-          username: u, password: pMatch[1], email: null, phone: null,
-          supplier: "FREE ADHAR", status, category: status === "unverified" ? "unverified" : "stock",
-        });
-        i += 1;
+        const tagText = pMatch[3] || pMatch[2] || "";
+        const matchedSeller = detectSellerName(l2);
+        // Sirf tab match karein agar Reverified/Verified/Unverified ho YA valid Seller name ho
+        if (/reverify|reverified|verified|unverified/i.test(pMatch[2]) || matchedSeller) {
+          used.add(i); used.add(i + 1);
+          const stRaw = pMatch[2].toLowerCase();
+          let status = "verified";
+          if (stRaw.startsWith("rev")) status = "reverified";
+          else if (stRaw.startsWith("unv")) status = "unverified";
+
+          items.push({
+            username: u, password: pMatch[1], email: null, phone: null,
+            supplier: matchedSeller || "FREE ADHAR", status, category: status === "unverified" ? "unverified" : "stock",
+          });
+          i += 1;
+        }
       }
     }
   }
@@ -540,12 +592,12 @@ function parseSmartBlocks(text, isAdmin) {
     soldDays = days;
   }
 
-  // Agar extra line mein seller ka naam likha ho (jaise HARDIK / MANISH / ANUJ / RAKESH)
-  for (const sName of SELLERS_LIST) {
-    if (new RegExp(`\\b${sName}\\b`, "i").test(extraText)) {
-      items.forEach((it) => { it.supplier = sName; });
-      break;
-    }
+  // Agar extra line mein "BY MANISH" ya seller naam likha ho (toh jinka supplier abhi FREE ADHAR hai unhe update kar do)
+  const extraSeller = detectSellerName(extraText);
+  if (extraSeller) {
+    items.forEach((it) => {
+      if (it.supplier === "FREE ADHAR") it.supplier = extraSeller;
+    });
   }
 
   items.forEach((it) => {
@@ -561,7 +613,6 @@ function tryLocalRegex(text, isAdmin) {
   const blockResult = parseSmartBlocks(text, isAdmin);
   if (blockResult) return blockResult;
 
-  // Menu Buttons & Slash Commands
   if (/^(\/sellers?|🏷️\s*sellers?|sellers?)$/i.test(text)) return { action: "SELLERS_MENU" };
   if (isAdmin && /^(👤\s*my\s*personal|my personal)$/i.test(text)) return { action: "LIST_IDS", bucket: "my_personal" };
   if (isAdmin && /^(👥\s*partner\s*personal|partner personal|dost personal)$/i.test(text)) return { action: "LIST_IDS", bucket: "partner_personal" };
@@ -587,18 +638,15 @@ function tryLocalRegex(text, isAdmin) {
     return { action: "SELLER_LIST", seller: sName, bucket };
   }
 
-  // Direct Search (4+ digits OR Email)
   if (/^\d{4,13}$/.test(text)) return { action: "SEARCH_ID", query: text };
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return { action: "SEARCH_ID", query: text };
 
   const searchMatch = text.match(/^(?:no|num|number|phone|mail|email|gmail|search|find|track)\s+(\S+)$/i);
   if (searchMatch) return { action: "SEARCH_ID", query: searchMatch[1] };
 
-  // ID Lookup
   const getMatch = text.match(/^(?:id\s*#?|#)(\d+)$/i);
   if (getMatch) return { action: "GET_ID", ids: [Number(getMatch[1])] };
 
-  // Quick Bucket Commands
   const stockMatch = text.match(/^stock\s*#?(\d+)$/i) || text.match(/^(?:id\s*#?|#)(\d+)\s+stock$/i);
   if (stockMatch) return { action: "SET_BUCKET", ids: [Number(stockMatch[1])], bucket: "stock" };
 
@@ -657,7 +705,7 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
 
   const systemPrompt = `You are Jarviis, an intelligent, crisp AI assistant + ID Manager.
 You understand English, Hindi, and Hinglish inputs, BUT you MUST ALWAYS reply strictly in clean, natural ENGLISH.
-Main Sellers: HARDIK, MANISH, ANUJ, RAKESH.
+Configured Sellers (ONLY these 4): HARDIK, MANISH, ANUJ, RAKESH (case-insensitive, e.g. "BY MANISH", "by hardik"). If not one of these 4, use FREE ADHAR.
 
 LIVE DATABASE SNAPSHOT:
 ${dbSnapshot}
@@ -669,11 +717,11 @@ ACTION: SELLERS_MENU
 
 2. Check a Seller's total accounts & summary ("Hardik ke kitne account hain", "Manish total"):
 ACTION: SELLER_VIEW
-SELLER: <HARDIK/MANISH/ANUJ/RAKESH or seller name>
+SELLER: <HARDIK/MANISH/ANUJ/RAKESH>
 
 3. Show a Seller's Stock / Sold / All IDs ("Hardik ka stock do", "Rakesh ki IDs bhejo"):
 ACTION: SELLER_LIST
-SELLER: <HARDIK/MANISH/ANUJ/RAKESH or seller name>
+SELLER: <HARDIK/MANISH/ANUJ/RAKESH>
 BUCKET: <stock/all/sold/unverified>
 
 4. Save 1 or more NEW IDs:
@@ -681,7 +729,7 @@ ACTION: ADD_BULK
 BUCKET: <${allowedBuckets}>
 DAYS: <guarantee days number or 0>
 ITEMS:
-<user> | <pass> | <email or NONE> | <phone or NONE> | <FREE ADHAR or seller name>
+<user> | <pass> | <email or NONE> | <phone or NONE> | <HARDIK/MANISH/ANUJ/RAKESH or FREE ADHAR>
 
 5. Mark 1 or MULTIPLE IDs as SOLD with days:
 ACTION: SELL_ID
@@ -762,12 +810,14 @@ function parseTextBrainOutput(rawText) {
   if (/ACTION:\s*SELLERS_MENU/i.test(clean)) return { action: "SELLERS_MENU" };
 
   if (/ACTION:\s*SELLER_VIEW/i.test(clean)) {
-    const seller = clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim().toUpperCase();
+    const rawSeller = clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim();
+    const seller = detectSellerName(rawSeller) || rawSeller?.toUpperCase();
     if (seller) return { action: "SELLER_VIEW", seller };
   }
 
   if (/ACTION:\s*SELLER_LIST/i.test(clean)) {
-    const seller = clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim().toUpperCase();
+    const rawSeller = clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim();
+    const seller = detectSellerName(rawSeller) || rawSeller?.toUpperCase();
     const bucket = clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "stock";
     if (seller) return { action: "SELLER_LIST", seller, bucket };
   }
@@ -786,7 +836,7 @@ function parseTextBrainOutput(rawText) {
       const p = parts[1] || "";
       const em = parts[2] && !/^NONE$/i.test(parts[2]) ? parts[2] : null;
       const ph = parts[3] && !/^NONE$/i.test(parts[3]) ? parts[3].replace(/\D/g, "") : null;
-      const supp = parts[4] && !/^NONE$/i.test(parts[4]) ? parts[4].toUpperCase() : "FREE ADHAR";
+      const supp = detectSellerName(parts[4]) || "FREE ADHAR";
       if (u && p && !/^</.test(u)) {
         items.push({
           username: u, password: p, email: em, phone: ph, supplier: supp,
@@ -1381,9 +1431,8 @@ function formatIdCard(r, plainPass, now, isAdmin) {
     badge = `🤝 SOLD (${gTxt})`;
   }
 
-  const srcName = (r.supplier && !/^(self|reverified|personal)$/i.test(r.supplier))
-    ? r.supplier.toUpperCase()
-    : "FREE ADHAR";
+  const matchedSeller = detectSellerName(r.supplier);
+  const srcName = matchedSeller || "FREE ADHAR";
 
   return [
     `🆔 <b>#${r.id}</b>  •  <b>${badge}</b>`,
