@@ -21,7 +21,7 @@ const FX_THUMBS = "5107584321108051014";
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX Aligned + Undo + ClearChat Edition Live!", { status: 200 });
+      return new Response("JarviisX Final Polished Edition Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -131,7 +131,7 @@ async function ensureSchema(env) {
   ).run().catch(() => {});
 }
 
-// ===================== UNDO ENGINE (PERSISTENT IN D1) =====================
+// ===================== UNDO ENGINE =====================
 async function saveUndoState(fromId, undoObj, env) {
   try {
     await env.DB.prepare("INSERT OR REPLACE INTO bot_meta (k, v) VALUES (?, ?)")
@@ -140,14 +140,10 @@ async function saveUndoState(fromId, undoObj, env) {
   } catch {}
 }
 
-async function executeUndoLast(fromId, chatId, msgId, isAdmin, env) {
+async function executeUndoLast(fromId, chatId, isAdmin, env) {
   const row = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = ?").bind(`undo_${fromId}`).first();
   if (!row?.v) {
-    const text = "ℹ️ <b>Nothing to undo.</b>";
-    const btns = [[{ text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }, { text: "🏠 MENU", callback_data: "menu:main" }]];
-    if (msgId) await sendTelegram(chatId, text, env, btns);
-    else await sendTelegram(chatId, text, env, btns);
-    return;
+    return sendTelegram(chatId, "ℹ️ <b>Nothing to undo.</b>", env, [footerRow(false)]);
   }
 
   let undo;
@@ -183,42 +179,83 @@ async function executeUndoLast(fromId, chatId, msgId, isAdmin, env) {
       );
     }
 
-    const doneText = `↩️ <b>UNDONE!</b>\n${escapeHtml(undo.desc || "Last action reversed successfully.")}`;
-    await sendTelegram(chatId, doneText, env, [[{ text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }, { text: "🏠 MENU", callback_data: "menu:main" }]], FX_THUMBS);
+    await sendTelegram(chatId, `↩️ <b>UNDONE!</b>\n${escapeHtml(undo.desc || "Last action reversed successfully.")}`, env, [footerRow(false)], FX_THUMBS);
   } catch (err) {
     console.error("Undo Error:", err);
-    await sendTelegram(chatId, "⚠️ Could not undo the last action.", env, [[{ text: "🏠 MENU", callback_data: "menu:main" }]]);
+    await sendTelegram(chatId, "⚠️ Could not undo the last action.", env, [footerRow(false)]);
   }
 }
 
-// ===================== CLEAR ALL CHAT (BATCH DELETE + WIPE ANIMATION) =====================
+// ===================== CLEAR ALL CHAT (ZERO BOUNCE-BACK!) =====================
+// Pehle FRESH MENU bhejta hai, PHIR uske upar ke saare 500 tak purane messages delete karta hai!
+// Isse chat kabhi 0-message empty nahi hoti aur Telegram app back nahi karta!
 async function executeClearChat(chatId, anchorMsgId, isAdmin, env) {
-  const statusMsgId = await sendTelegram(chatId, "💨 <b>Erasing chat messages...</b>", env);
-  await new Promise((resolve) => setTimeout(resolve, 350));
-
-  const maxId = Math.max(anchorMsgId || 0, statusMsgId || 0);
-  if (maxId > 0) {
-    const startId = Math.max(1, maxId - 199);
-    const batch1 = [];
-    const batch2 = [];
-    for (let id = maxId; id >= startId; id--) {
-      if (batch1.length < 100) batch1.push(id);
-      else batch2.push(id);
-    }
-    const calls = [];
-    if (batch1.length) calls.push(deleteMessagesBatch(chatId, batch1, env));
-    if (batch2.length) calls.push(deleteMessagesBatch(chatId, batch2, env));
-    await Promise.allSettled(calls);
-  }
-
   const { msg, buttons } = await buildMainMenu(env, isAdmin);
-  await sendTelegram(chatId, `✨ <b>Chat Cleared!</b> <i>(All saved IDs are 100% safe)</i>\n\n${msg}`, env, buttons, FX_CONFETTI);
+  const freshMenuId = await sendTelegram(
+    chatId,
+    `✨ <b>Chat Cleared!</b> <i>(All saved IDs are 100% safe)</i>\n\n${msg}`,
+    env,
+    buttons,
+    FX_CONFETTI
+  );
+
+  const deleteFrom = freshMenuId ? freshMenuId - 1 : (anchorMsgId || 0);
+  if (deleteFrom > 0) {
+    const startId = Math.max(1, deleteFrom - 499);
+    const batches = [];
+    let current = [];
+    for (let id = deleteFrom; id >= startId; id--) {
+      current.push(id);
+      if (current.length === 100) {
+        batches.push(deleteMessagesBatch(chatId, current, env));
+        current = [];
+      }
+    }
+    if (current.length) batches.push(deleteMessagesBatch(chatId, current, env));
+    await Promise.allSettled(batches);
+  }
+}
+
+async function executeSellerClearChat(chatId, anchorMsgId, sellerName, env) {
+  const freshMenuId = await sendSellerQuotaMenu(sellerName, chatId, env, "✨ <b>Chat Cleared!</b>\n\n");
+  const deleteFrom = freshMenuId ? freshMenuId - 1 : (anchorMsgId || 0);
+  if (deleteFrom > 0) {
+    const startId = Math.max(1, deleteFrom - 399);
+    const batches = [];
+    let current = [];
+    for (let id = deleteFrom; id >= startId; id--) {
+      current.push(id);
+      if (current.length === 100) {
+        batches.push(deleteMessagesBatch(chatId, current, env));
+        current = [];
+      }
+    }
+    if (current.length) batches.push(deleteMessagesBatch(chatId, current, env));
+    await Promise.allSettled(batches);
+  }
 }
 
 function footerRow(includeUndo = false) {
   return includeUndo
     ? [{ text: "↩️ UNDO", callback_data: "undo:last" }, { text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }, { text: "🏠 MENU", callback_data: "menu:main" }]
     : [{ text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }, { text: "🏠 MENU", callback_data: "menu:main" }];
+}
+
+// 1-Tap Copy Full Email buttons sirf un IDs ke liye jinka email > 23 chars (truncated) ho!
+function buildMailCopyButtons(rows) {
+  const longMailRows = (rows || []).filter((r) => r.email && r.email.length > 23);
+  if (!longMailRows.length) return [];
+  const btnRows = [];
+  for (let i = 0; i < longMailRows.length; i += 2) {
+    const r1 = longMailRows[i];
+    const row = [{ text: `📋 #${r1.id} Full Mail`, copy_text: { text: r1.email } }];
+    if (longMailRows[i + 1]) {
+      const r2 = longMailRows[i + 1];
+      row.push({ text: `📋 #${r2.id} Full Mail`, copy_text: { text: r2.email } });
+    }
+    btnRows.push(row);
+  }
+  return btnRows;
 }
 
 // ===================== MAIN UPDATE ROUTER =====================
@@ -295,19 +332,17 @@ async function handleUpdate(update, env) {
 
     if (!finalText) return;
 
-    // 1. Clear Chat & Undo Quick Commands
     if (/^(\/clear|🧹\s*clear\s*chat|clear\s*chat|clear\s*all\s*chat)$/i.test(finalText)) {
       await executeClearChat(chatId, userMsgId, isAdmin, env);
       await Promise.allSettled(bgTasks);
       return;
     }
     if (/^(\/undo|↩️\s*undo|undo)$/i.test(finalText)) {
-      await executeUndoLast(fromId, chatId, null, isAdmin, env);
+      await executeUndoLast(fromId, chatId, isAdmin, env);
       await Promise.allSettled(bgTasks);
       return;
     }
 
-    // 2. Main Menu
     if (/^(\/start|\/menu|⚡\s*menu|menu|home|dashboard|cancel)$/i.test(finalText)) {
       trackModeRam.set(fromId, null);
       sellerAddRam.set(fromId, null);
@@ -318,7 +353,6 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 3. Manual Seller Batch Add Mode
     const pendingSeller = sellerAddRam.get(fromId);
     if (pendingSeller) {
       if (!/^(\/|👤|👥|🟢|🤝|❌|🏷️|📱|📧|⚡|⚠️|🧹|↩️)/.test(finalText)) {
@@ -334,7 +368,6 @@ async function handleUpdate(update, env) {
       sellerAddRam.set(fromId, null);
     }
 
-    // 4. Reset All Command (Admin Only!)
     if (/^(\/reset|reset\s*all|⚠️\s*reset\s*all)$/i.test(finalText)) {
       if (!isAdmin) await sendTelegram(chatId, "⛔ Only Admin can reset the database.", env);
       else await sendResetStep1(chatId, null, env);
@@ -342,7 +375,6 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 5. Bulk / Block Paste -> Clean Pending Menu
     const blockResult = parseSmartBlocks(finalText, isAdmin);
     if (blockResult) {
       trackModeRam.set(fromId, null);
@@ -351,7 +383,6 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 6. Instant Local Shortcuts
     const local = tryLocalRegex(finalText, isAdmin);
     if (local) {
       trackModeRam.set(fromId, null);
@@ -360,7 +391,6 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 7. Track Mode Search
     if (trackModeRam.get(fromId) && !/\s/.test(finalText)) {
       trackModeRam.set(fromId, null);
       await executeIntent({ action: "SEARCH_ID", query: finalText }, chatId, fromId, isAdmin, roles, env, finalText, bgTasks);
@@ -382,7 +412,6 @@ async function handleUpdate(update, env) {
 
     trackModeRam.set(fromId, null);
 
-    // 8. Anti-Hang Brain
     bgTasks.push(sendTyping(chatId, env));
     const intent = await askSmartBrain(finalText, fromId, isAdmin, env);
     if (intent.action === "ADD_BULK") {
@@ -521,14 +550,7 @@ async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, is
 
 // ===================== FUTURE SELLER READ-ONLY QUOTA HANDLER =====================
 async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, env) {
-  if (/^(\/clear|clear\s*chat)$/i.test(text)) {
-    const statusId = await sendTelegram(chatId, "💨 <b>Erasing chat...</b>", env);
-    await new Promise((r) => setTimeout(r, 350));
-    const maxId = Math.max(userMsgId || 0, statusId || 0);
-    if (maxId > 0) await deleteMessagesBatch(chatId, Array.from({ length: Math.min(100, maxId) }, (_, i) => maxId - i), env);
-    await sendSellerQuotaMenu(sellerName, chatId, env);
-    return;
-  }
+  if (/^(\/clear|clear\s*chat)$/i.test(text)) return executeSellerClearChat(chatId, userMsgId, sellerName, env);
   if (/^(\/start|\/menu|menu|home|dashboard)$/i.test(text)) return sendSellerQuotaMenu(sellerName, chatId, env);
   if (/^(\/all|all|all list)$/i.test(text)) return sendSellerQuotaList(sellerName, "all", 0, chatId, env);
   if (/^(\/verified|verified)$/i.test(text)) return sendSellerQuotaList(sellerName, "verified", 0, chatId, env);
@@ -551,12 +573,12 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
     chatId,
     `🔍 <b>${sellerName} SEARCH (${rows.length})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
     rows.map((r, i) => formatSellerQuotaCard(r, passes[i])),
-    [[{ text: "🧹 CLEAR", callback_data: "qclear:all" }, { text: "🏠 MENU", callback_data: "qmenu:main" }]],
+    [...buildMailCopyButtons(rows), [{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }, { text: "🏠 MENU", callback_data: "qmenu:main" }]],
     env
   );
 }
 
-async function sendSellerQuotaMenu(sellerName, chatId, env) {
+async function sendSellerQuotaMenu(sellerName, chatId, env, prefix = "") {
   const { results } = await env.DB.prepare(
     "SELECT status, category FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal')"
   ).bind(sellerName).all();
@@ -565,7 +587,7 @@ async function sendSellerQuotaMenu(sellerName, chatId, env) {
   const unv = rows.filter((r) => r.status === "unverified" || r.category === "unverified").length;
   const ver = total - unv;
 
-  await sendTelegram(chatId, [
+  return sendTelegram(chatId, `${prefix}` + [
     `🏷️ <b>${sellerName} QUOTA PANEL</b>`,
     `━━━━━━━━━━━━━━━━━━`,
     `📋 <b>ALL LIST</b>     ▸  <b>${total}</b>`,
@@ -577,13 +599,12 @@ async function sendSellerQuotaMenu(sellerName, chatId, env) {
     [{ text: `📋 ALL LIST (${total})`, callback_data: "qlist:all:0" }],
     [{ text: `✅ VERIFIED (${ver})`, callback_data: "qlist:verified:0" }, { text: `❌ UNVERIFIED (${unv})`, callback_data: "qlist:unverified:0" }],
     [{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }],
-  ]);
+  ], prefix ? FX_CONFETTI : null);
 }
 
 async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
   const limit = 8;
-  let filterSql = "";
-  let title = `📋 ${sellerName} — ALL LIST`;
+  let filterSql = "", title = `📋 ${sellerName} — ALL LIST`;
   if (mode === "verified") { filterSql = " AND status != 'unverified' AND category != 'unverified'"; title = `✅ ${sellerName} — VERIFIED`; }
   else if (mode === "unverified") { filterSql = " AND (status = 'unverified' OR category = 'unverified')"; title = `❌ ${sellerName} — UNVERIFIED`; }
 
@@ -604,26 +625,40 @@ async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `qlist:${mode}:${offset + limit}` });
   navRow.push({ text: "🏠 MENU", callback_data: "qmenu:main" });
 
-  await sendTelegram(chatId, `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000), env, [navRow, [{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }]]);
+  await sendTelegram(
+    chatId,
+    `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000),
+    env,
+    [...buildMailCopyButtons(results), navRow, [{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }]]
+  );
 }
 
-// ===================== ALIGNED MONOSPACE CARD FORMAT =====================
+// ===================== PIXEL-PERFECT ALIGNED CARD (1-LINE MAIL + SELLER LINE!) =====================
 function formatAlignedRows(r, plainPass) {
   const NB = "\u00A0";
-  const L_USER = `<code>USERNAME -</code>${NB}${NB}`;
-  const L_PASS = `<code>PASSWORD -</code>${NB}${NB}`;
-  const L_MAIL = `<code>MAIL${NB}${NB}${NB}${NB}${NB}-</code>${NB}${NB}`;
-  const L_MNO  = `<code>M-NO${NB}${NB}${NB}${NB}${NB}-</code>${NB}${NB}`;
+  const L_USER   = `<code>USERNAME -</code>${NB}`;
+  const L_PASS   = `<code>PASSWORD -</code>${NB}`;
+  const L_MAIL   = `<code>MAIL${NB}${NB}${NB}${NB}${NB}-</code>${NB}`;
+  const L_MNO    = `<code>M-NO${NB}${NB}${NB}${NB}${NB}-</code>${NB}`;
+  const L_SELLER = `<code>SELLER${NB}${NB}${NB}-</code>${NB}`;
 
-  const mailVal = r.email ? `<code>${escapeHtml(r.email)}</code>` : "—";
+  const rawMail = r.email || "";
+  const mailDisplay = !rawMail
+    ? "—"
+    : rawMail.length > 23
+    ? `<code>${escapeHtml(rawMail.slice(0, 22))}…</code>`
+    : `<code>${escapeHtml(rawMail)}</code>`;
+
   const phoneVal = r.phone ? `<code>${escapeHtml(r.phone)}</code>` : "—";
   const subTxt = r.sub_user ? `  <b>USER - ${escapeHtml(r.sub_user)}</b>` : "";
+  const srcName = normalizeSeller(r.supplier);
 
   return [
     `${L_USER}<code>${escapeHtml(r.username)}</code>`,
     `${L_PASS}<code>${escapeHtml(plainPass)}</code>`,
-    `${L_MAIL}${mailVal}`,
+    `${L_MAIL}${mailDisplay}`,
     `${L_MNO}${phoneVal}${subTxt}`,
+    `${L_SELLER}<code>${escapeHtml(srcName)}</code>`,
   ];
 }
 
@@ -633,8 +668,6 @@ function formatSellerQuotaCard(r, plainPass) {
   return [
     `🆔 <b>#${r.id}</b>  •  <b>${badge}</b>`,
     ...formatAlignedRows(r, plainPass),
-    ``,
-    `<b>[[ ${escapeHtml(normalizeSeller(r.supplier))} ]]</b>`,
   ].join("\n");
 }
 
@@ -654,8 +687,6 @@ function formatIdCard(r, plainPass, now, isAdmin) {
   return [
     `🆔 <b>#${r.id}</b>  •  <b>${badge}</b>`,
     ...formatAlignedRows(r, plainPass),
-    ``,
-    `<b>[[ ${escapeHtml(normalizeSeller(r.supplier))} ]]</b>`,
   ].join("\n");
 }
 
@@ -681,11 +712,7 @@ async function handleCallback(cb, env, roles) {
     else if (cmd === "qlist") { await answerCallback(cb.id, "Loading...", env); await sendSellerQuotaList(sellerScope, parts[1] || "all", Number(parts[2]) || 0, chatId, env); }
     else if (cmd === "qclear") {
       await answerCallback(cb.id, "Clearing...", env);
-      const statusId = await sendTelegram(chatId, "💨 <b>Erasing chat...</b>", env);
-      await new Promise((r) => setTimeout(r, 350));
-      const maxId = Math.max(msgId || 0, statusId || 0);
-      if (maxId > 0) await deleteMessagesBatch(chatId, Array.from({ length: Math.min(100, maxId) }, (_, i) => maxId - i), env);
-      await sendSellerQuotaMenu(sellerScope, chatId, env);
+      await executeSellerClearChat(chatId, msgId, sellerScope, env);
     } else {
       await answerCallback(cb.id, "⛔ Read-only quota access.", env, true);
     }
@@ -698,7 +725,7 @@ async function handleCallback(cb, env, roles) {
   switch (cmd) {
     case "chat": {
       if (parts[1] === "clear") {
-        await answerCallback(cb.id, "Erasing chat...", env);
+        await answerCallback(cb.id, "Clearing...", env);
         await executeClearChat(chatId, msgId, isAdmin, env);
       }
       break;
@@ -706,7 +733,7 @@ async function handleCallback(cb, env, roles) {
 
     case "undo": {
       await answerCallback(cb.id, "Undoing...", env);
-      await executeUndoLast(fromId, chatId, msgId, isAdmin, env);
+      await executeUndoLast(fromId, chatId, isAdmin, env);
       break;
     }
 
@@ -849,7 +876,7 @@ async function handleCallback(cb, env, roles) {
       await sendTelegram(chatId, [
         `➕ <b>ADD IDs TO ${escapeHtml(seller)}</b>`,
         `━━━━━━━━━━━━━━━━━━`,
-        `Paste up to <b>20+ IDs</b> now (saved under <b>[[ ${escapeHtml(seller)} ]]</b> &amp; raw message deleted):`,
+        `Paste up to <b>20+ IDs</b> now (saved under <b>${escapeHtml(seller)}</b> &amp; raw message deleted):`,
         ``,
         `• 4-line blocks (Phone/Mail any order, e.g. <code>8175887878 BY ${seller}/SEETARAM</code>)`,
         `• Single lines: <code>user1 pass1</code> or <code>user1 pass1 mail@gmail.com 9876543210</code>`,
@@ -913,7 +940,9 @@ async function handleCallback(cb, env, roles) {
 
     case "backcard": {
       await answerCallback(cb.id, "Back", env);
-      await editTelegramMarkup(chatId, msgId, buildIdCardButtons(parts[1], isAdmin, false), env);
+      const ids = parseIdRange(parts[1]);
+      const single = ids.length === 1 ? await findAccount(ids[0], null, env) : null;
+      await editTelegramMarkup(chatId, msgId, buildIdCardButtons(parts[1], isAdmin, false, single), env);
       break;
     }
 
@@ -1020,7 +1049,7 @@ async function saveBulkItemsToDb(items, days, fromId, isAdmin, roles, env, bgTas
         roles.partnerId,
         `👤 <b>Personal List Updated!</b>\nAdmin added ${addedToPartnerPers.length} ID(s) to your Personal list:\n\n`,
         addedToPartnerPers.map((s) => formatIdCard(s, s.password, now, false)),
-        [footerRow(false)],
+        [...buildMailCopyButtons(addedToPartnerPers), footerRow(false)],
         env,
         FX_CONFETTI
       );
@@ -1148,7 +1177,7 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
   for (const raw of rawLines) {
     const line = raw
       .replace(/^[\d.)•\-*\s]+/, "")
-      .replace(/^(?:USERNAME|USER|PASSWORD|PASS|MAIL|EMAIL|GMAIL|M-NO|MNO|NOM|NO|NUMBER|MOBILE)\s*[-:]\s*/i, "")
+      .replace(/^(?:USERNAME|USER|PASSWORD|PASS|MAIL|EMAIL|GMAIL|M-NO|MNO|NOM|NO|NUMBER|MOBILE|SELLER)\s*[-:]\s*/i, "")
       .trim();
     if (!line) continue;
 
@@ -1187,7 +1216,7 @@ function parseSmartBlocks(text, isAdmin) {
   if (!rawLines.length) return null;
 
   const lines = rawLines.map((l) =>
-    l.replace(/^(?:USERNAME|USER|PASSWORD|PASS|MAIL|EMAIL|GMAIL|M-NO|MNO|NOM|NO|NUMBER|MOBILE)\s*[-:]\s*/i, "").trim()
+    l.replace(/^(?:USERNAME|USER|PASSWORD|PASS|MAIL|EMAIL|GMAIL|M-NO|MNO|NOM|NO|NUMBER|MOBILE|SELLER)\s*[-:]\s*/i, "").trim()
   );
 
   const items = [];
@@ -1588,17 +1617,14 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       }
       if (!saved.length) return;
 
-      await saveUndoState(fromId, {
-        type: "delete_ids",
-        ids: saved.map((s) => s.id),
-        desc: `Removed ${saved.length} newly added ID(s).`,
-      }, env);
+      await saveUndoState(fromId, { type: "delete_ids", ids: saved.map((s) => s.id), desc: `Removed ${saved.length} newly added ID(s).` }, env);
 
       const sellerSummary = Object.entries(sellerCount).map(([k, v]) => `${k} (${v})`).join(" | ");
-      const header = `✅ <b>Added ${saved.length} ID(s) to [[ ${escapeHtml(intent.fromSellerAdd || saved[0].supplier)} ]]</b>\n<i>Raw message erased automatically.</i>\n━━━━━━━━━━━━━━━━━━\n\n`;
+      const header = `✅ <b>Added ${saved.length} ID(s) to ${escapeHtml(intent.fromSellerAdd || saved[0].supplier)}</b>\n<i>Raw message erased automatically.</i>\n━━━━━━━━━━━━━━━━━━\n\n`;
       const firstId = saved[0].id, lastId = saved[saved.length - 1].id;
       const idArg = firstId === lastId ? String(firstId) : `${firstId}-${lastId}`;
       const buttons = [
+        ...buildMailCopyButtons(saved),
         ...buildIdCardButtons(idArg, isAdmin, true),
         ...(intent.fromSellerAdd ? [[{ text: `➕ Add More (${intent.fromSellerAdd})`, callback_data: `sadd:${intent.fromSellerAdd}` }, { text: `🏷️ ${intent.fromSellerAdd}`, callback_data: `sview:${intent.fromSellerAdd}` }]] : []),
       ];
@@ -1637,9 +1663,9 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
 
       const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
       if (results.length <= 3) {
-        for (let i = 0; i < results.length; i++) await sendTelegram(chatId, formatIdCard(results[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(results[i].id), isAdmin, false));
+        for (let i = 0; i < results.length; i++) await sendTelegram(chatId, formatIdCard(results[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(results[i].id), isAdmin, false, results[i]));
       } else {
-        await sendChunkedCards(chatId, `🔍 <b>SEARCH RESULTS (${results.length}) — "${escapeHtml(q)}"</b>\n━━━━━━━━━━━━━━━━━━\n\n`, results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)), [footerRow(false)], env);
+        await sendChunkedCards(chatId, `🔍 <b>SEARCH RESULTS (${results.length}) — "${escapeHtml(q)}"</b>\n━━━━━━━━━━━━━━━━━━\n\n`, results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)), [...buildMailCopyButtons(results), footerRow(false)], env);
       }
       return;
     }
@@ -1648,7 +1674,7 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       const rows = (await Promise.all((intent.ids || []).map((id) => findAccount(id, null, env)))).filter((r) => r && (isAdmin || !isAdminPrivate(r)));
       if (!rows.length) return sendTelegram(chatId, "❌ ID not found.", env, [footerRow(false)]);
       const passes = await Promise.all(rows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-      for (let i = 0; i < rows.length; i++) await sendTelegram(chatId, formatIdCard(rows[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(rows[i].id), isAdmin, false));
+      for (let i = 0; i < rows.length; i++) await sendTelegram(chatId, formatIdCard(rows[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(rows[i].id), isAdmin, false, rows[i]));
       return;
     }
 
@@ -1760,7 +1786,7 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   if (results.length === 1 && offset === 0) {
     return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, [
-      ...buildIdCardButtons(String(results[0].id), isAdmin, false),
+      ...buildIdCardButtons(String(results[0].id), isAdmin, false, results[0]),
       [{ text: `⬅️ ${seller}`, callback_data: `sview:${seller}` }],
     ]);
   }
@@ -1771,10 +1797,15 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `slist:${seller}:${bucket}:${offset + limit}` });
   navRow.push({ text: `⬅️ ${seller}`, callback_data: `sview:${seller}` });
 
-  return sendTelegram(chatId, `<b>${escapeHtml(title)} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000), env, [navRow, footerRow(false)]);
+  return sendTelegram(
+    chatId,
+    `<b>${escapeHtml(title)} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000),
+    env,
+    [...buildMailCopyButtons(results), navRow, footerRow(false)]
+  );
 }
 
-// ===================== BUCKET / SOLD / SELLER ACTIONS (WITH UNDO!) =====================
+// ===================== BUCKET / SOLD / SELLER ACTIONS =====================
 async function applySellerChange(ids, seller, chatId, msgId, fromId, isAdmin, env) {
   recentIdsRam = null;
   const now = Date.now();
@@ -1792,9 +1823,9 @@ async function applySellerChange(ids, seller, chatId, msgId, fromId, isAdmin, en
   const updatedRows = (await Promise.all(rows.map((r) => findAccount(r.id, null, env)))).filter(Boolean);
   const passes = await Promise.all(updatedRows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   const idArg = updatedRows.length === 1 ? String(updatedRows[0].id) : `${updatedRows[0].id}-${updatedRows[updatedRows.length - 1].id}`;
-  const buttons = buildIdCardButtons(idArg, isAdmin, true);
+  const buttons = buildIdCardButtons(idArg, isAdmin, true, updatedRows.length === 1 ? updatedRows[0] : null);
   const text = updatedRows.length > 10
-    ? `✅ <b>Moved ${updatedRows.length} IDs (#${idArg}) to [[ ${escapeHtml(seller)} ]]!</b>`
+    ? `✅ <b>Moved ${updatedRows.length} IDs (#${idArg}) to ${escapeHtml(seller)}!</b>`
     : updatedRows.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n").slice(0, 4000);
 
   if (msgId) await editTelegramText(chatId, msgId, text, buttons, env);
@@ -1826,7 +1857,7 @@ async function applySellDays(ids, days, chatId, msgId, fromId, isAdmin, roles, e
   const updatedRows = (await Promise.all(unsoldRows.map((r) => findAccount(r.id, null, env)))).filter(Boolean);
   const passes = await Promise.all(updatedRows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   const idArg = updatedRows.length === 1 ? String(updatedRows[0].id) : `${updatedRows[0].id}-${updatedRows[updatedRows.length - 1].id}`;
-  const buttons = buildIdCardButtons(idArg, isAdmin, true);
+  const buttons = buildIdCardButtons(idArg, isAdmin, true, updatedRows.length === 1 ? updatedRows[0] : null);
   const cardText = updatedRows.length > 10
     ? `🤝 <b>Marked ${updatedRows.length} IDs (#${idArg}) as SOLD (${days} Days)!</b>`
     : updatedRows.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n").slice(0, 4000);
@@ -1863,7 +1894,7 @@ async function applyBucketChange(ids, bucket, chatId, msgId, fromId, isAdmin, ro
   const updatedRows = (await Promise.all(rows.map((r) => findAccount(r.id, null, env)))).filter(Boolean);
   const passes = await Promise.all(updatedRows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   const idArg = updatedRows.length === 1 ? String(updatedRows[0].id) : `${updatedRows[0].id}-${updatedRows[updatedRows.length - 1].id}`;
-  const buttons = buildIdCardButtons(idArg, isAdmin, true);
+  const buttons = buildIdCardButtons(idArg, isAdmin, true, updatedRows.length === 1 ? updatedRows[0] : null);
   const cardText = updatedRows.length > 10
     ? `✅ <b>Moved ${updatedRows.length} IDs (#${idArg}) to ${bucket.replace("_", " ").toUpperCase()}!</b>`
     : updatedRows.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n").slice(0, 4000);
@@ -1876,7 +1907,7 @@ async function applyBucketChange(ids, bucket, chatId, msgId, fromId, isAdmin, ro
       roles.partnerId,
       `👤 <b>Personal List Updated!</b>\nAdmin added ${updatedRows.length} ID(s) to your Personal list:\n\n`,
       updatedRows.map((r, i) => formatIdCard(r, passes[i], now, false)),
-      [footerRow(false)],
+      [...buildMailCopyButtons(updatedRows), footerRow(false)],
       env,
       FX_CONFETTI
     );
@@ -1905,15 +1936,19 @@ async function sendBucketList(bucket, offset, chatId, isAdmin, env) {
   if (!results.length) return sendTelegram(chatId, `<b>${title}</b>\n━━━━━━━━━━━━━━━━━━\n📭 No IDs in this list yet.`, env, [footerRow(false)]);
 
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-  if (results.length === 1 && offset === 0) return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, buildIdCardButtons(String(results[0].id), isAdmin, false));
+  if (results.length === 1 && offset === 0) {
+    return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, buildIdCardButtons(String(results[0].id), isAdmin, false, results[0]));
+  }
 
   const cards = results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n");
   const navRow = [];
   if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `list:${bucket}:${Math.max(0, offset - limit)}` });
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `list:${bucket}:${offset + limit}` });
-  const rows = navRow.length ? [navRow, footerRow(false)] : [footerRow(false)];
+  const btnRows = [...buildMailCopyButtons(results)];
+  if (navRow.length) btnRows.push(navRow);
+  btnRows.push(footerRow(false));
 
-  return sendTelegram(chatId, `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000), env, rows);
+  return sendTelegram(chatId, `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000), env, btnRows);
 }
 
 async function openTracker(mode, chatId, fromId, isAdmin, env) {
@@ -1950,17 +1985,23 @@ function resolveBucket(r) {
   return "stock";
 }
 
-function buildIdCardButtons(idArg, isAdmin, includeUndo = false) {
-  const base = isAdmin
-    ? [
-        [{ text: "👤 MY PERSONAL", callback_data: `sb:my_personal:${idArg}` }, { text: "👥 PARTNER PERSONAL", callback_data: `sb:partner_personal:${idArg}` }],
-        [{ text: "🤝 SOLD", callback_data: `askdays:${idArg}` }, { text: "🟢 STOCK", callback_data: `sb:stock:${idArg}` }],
-        [{ text: "❌ UNVERIFIED", callback_data: `sb:unverified:${idArg}` }, { text: "🏷️ SELLERS", callback_data: `smenu:${idArg}` }],
-      ]
-    : [
-        [{ text: "🤝 SOLD", callback_data: `askdays:${idArg}` }, { text: "🟢 STOCK", callback_data: `sb:stock:${idArg}` }],
-        [{ text: "❌ UNVERIFIED", callback_data: `sb:unverified:${idArg}` }, { text: "🏷️ SELLERS", callback_data: `smenu:${idArg}` }],
-      ];
+function buildIdCardButtons(idArg, isAdmin, includeUndo = false, singleRow = null) {
+  const base = [];
+  if (singleRow && singleRow.email && singleRow.email.length > 23) {
+    base.push([{ text: "📋 COPY FULL MAIL", copy_text: { text: singleRow.email } }]);
+  }
+  if (isAdmin) {
+    base.push(
+      [{ text: "👤 MY PERSONAL", callback_data: `sb:my_personal:${idArg}` }, { text: "👥 PARTNER PERSONAL", callback_data: `sb:partner_personal:${idArg}` }],
+      [{ text: "🤝 SOLD", callback_data: `askdays:${idArg}` }, { text: "🟢 STOCK", callback_data: `sb:stock:${idArg}` }],
+      [{ text: "❌ UNVERIFIED", callback_data: `sb:unverified:${idArg}` }, { text: "🏷️ SELLERS", callback_data: `smenu:${idArg}` }]
+    );
+  } else {
+    base.push(
+      [{ text: "🤝 SOLD", callback_data: `askdays:${idArg}` }, { text: "🟢 STOCK", callback_data: `sb:stock:${idArg}` }],
+      [{ text: "❌ UNVERIFIED", callback_data: `sb:unverified:${idArg}` }, { text: "🏷️ SELLERS", callback_data: `smenu:${idArg}` }]
+    );
+  }
   base.push(footerRow(includeUndo));
   return base;
 }
@@ -2124,18 +2165,14 @@ function registerCommands(env) {
 function deleteTelegramMessage(chatId, msgId, env) {
   if (!msgId) return Promise.resolve();
   return fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/deleteMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, message_id: msgId }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: chatId, message_id: msgId }),
   }).catch(() => {});
 }
 
 function deleteMessagesBatch(chatId, msgIds, env) {
   if (!msgIds?.length) return Promise.resolve();
   return fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/deleteMessages`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, message_ids: msgIds.slice(0, 100) }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: chatId, message_ids: msgIds.slice(0, 100) }),
   }).catch(() => {});
 }
 
