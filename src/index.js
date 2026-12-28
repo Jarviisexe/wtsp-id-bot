@@ -4,17 +4,18 @@ const historyRam = new Map();
 const toneRam = new Map();
 const trackModeRam = new Map();
 const sellerAddRam = new Map();
-const modelCooldown = new Map(); // Busy/Timeout models ko temporarily skip karne ke liye!
+const modelCooldown = new Map();
 let recentIdsRam = null;
 let migrated = false;
 let commandsSet = false;
+let resetInProgress = false;
 
 const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH"];
 
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX Anti-Hang Edition (Hydrogen + Helium + Groq) Live!", { status: 200 });
+      return new Response("JarviisX Anti-Hang + Triple-Check Reset Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -47,8 +48,7 @@ async function fetchWithTimeout(url, options, timeoutMs = 4500) {
 }
 
 function isModelOnCooldown(modelName) {
-  const until = modelCooldown.get(modelName) || 0;
-  return Date.now() < until;
+  return Date.now() < (modelCooldown.get(modelName) || 0);
 }
 
 function setModelCooldown(modelName, minutes) {
@@ -184,7 +184,7 @@ async function handleUpdate(update, env) {
     // 2. Manual Seller Batch Add Mode
     const pendingSeller = sellerAddRam.get(fromId);
     if (pendingSeller) {
-      if (!/^(\/|👤|👥|🟢|🤝|❌|🏷️|📱|📧|⚡)/.test(text)) {
+      if (!/^(\/|👤|👥|🟢|🤝|❌|🏷️|📱|📧|⚡|⚠️)/.test(text)) {
         const parsedBatch = parseManualSellerBatch(text, pendingSeller, isAdmin);
         if (parsedBatch) {
           sellerAddRam.set(fromId, null);
@@ -196,7 +196,18 @@ async function handleUpdate(update, env) {
       sellerAddRam.set(fromId, null);
     }
 
-    // 3. Instant Local Shortcuts & Block Paste
+    // 3. Reset All text command check (Admin Only!)
+    if (/^(\/reset|reset\s*all|⚠️\s*reset\s*all)$/i.test(text)) {
+      if (!isAdmin) {
+        await sendTelegram(chatId, "⛔ Only Admin can reset the database.", env);
+      } else {
+        await sendResetStep1(chatId, null, env);
+      }
+      await Promise.allSettled(bgTasks);
+      return;
+    }
+
+    // 4. Instant Local Shortcuts & Block Paste
     const local = tryLocalRegex(text, isAdmin);
     if (local) {
       trackModeRam.set(fromId, null);
@@ -205,7 +216,7 @@ async function handleUpdate(update, env) {
       return;
     }
 
-    // 4. Track Mode Search
+    // 5. Track Mode Search
     if (trackModeRam.get(fromId) && !/\s/.test(text)) {
       trackModeRam.set(fromId, null);
       await executeIntent({ action: "SEARCH_ID", query: text }, chatId, fromId, isAdmin, roles, env, text, bgTasks);
@@ -228,7 +239,7 @@ async function handleUpdate(update, env) {
 
     trackModeRam.set(fromId, null);
 
-    // 5. Anti-Hang Brain (Gemini 4 Hydrogen -> Helium -> Flash-Lite -> Groq)
+    // 6. Anti-Hang Brain (Gemini 4 Hydrogen -> Helium -> Flash-Lite -> Groq)
     bgTasks.push(sendTyping(chatId, env));
     const intent = await askSmartBrain(text, fromId, isAdmin, env);
     await executeIntent(intent, chatId, fromId, isAdmin, roles, env, text, bgTasks);
@@ -268,6 +279,59 @@ async function handleCallback(cb, env, roles) {
       sellerAddRam.set(fromId, null);
       const { msg, buttons } = await buildMainMenu(env, isAdmin);
       await sendTelegram(chatId, msg, env, buttons);
+      break;
+    }
+
+    // ---------- TRIPLE-CHECK RESET ALL (ADMIN ONLY!) ----------
+    case "reset": {
+      if (!isAdmin) {
+        await answerCallback(cb.id, "⛔ Only Admin can reset!", env, true);
+        break;
+      }
+      const step = parts[1];
+      if (step === "step1") {
+        await answerCallback(cb.id, "Check 1 / 3", env);
+        await sendResetStep1(chatId, msgId, env);
+      } else if (step === "step2") {
+        await answerCallback(cb.id, "Check 2 / 3", env);
+        const msg = [
+          `🚨 <b>RESET ALL — CHECK 2 / 3</b>`,
+          `━━━━━━━━━━━━━━━━━━`,
+          `Are you 100% sure?`,
+          `All IDs (My Personal, Partner Personal, Stock, Solds, Unverified, Sellers) and history will be wiped and restarted from <b>#1</b>.`,
+          ``,
+          `<i>A full Excel (.csv) backup file will be sent right before deletion.</i>`,
+        ].join("\n");
+        const buttons = [
+          [{ text: "⚠️ Yes, I am Sure (2/3)", callback_data: "reset:step3" }],
+          [{ text: "❌ Cancel", callback_data: "reset:cancel" }],
+        ];
+        await editTelegramText(chatId, msgId, msg, buttons, env);
+      } else if (step === "step3") {
+        await answerCallback(cb.id, "Final Check 3 / 3", env);
+        const msg = [
+          `💣 <b>RESET ALL — FINAL CHECK (3 / 3)</b>`,
+          `━━━━━━━━━━━━━━━━━━`,
+          `Tap the button below to confirm:`,
+          `1️⃣ Generate &amp; send full backup file (.csv)`,
+          `2️⃣ Permanently DELETE ALL data &amp; reset IDs to #1`,
+        ].join("\n");
+        const buttons = [
+          [{ text: "🗑️ CONFIRM & DELETE ALL (3/3)", callback_data: "reset:confirm" }],
+          [{ text: "❌ Cancel", callback_data: "reset:cancel" }],
+        ];
+        await editTelegramText(chatId, msgId, msg, buttons, env);
+      } else if (step === "cancel") {
+        await answerCallback(cb.id, "Cancelled", env);
+        await editTelegramText(chatId, msgId, "✅ <b>Reset Cancelled.</b> All your data is safe!", [[{ text: "🏠 MENU", callback_data: "menu:main" }]], env);
+      } else if (step === "confirm") {
+        if (resetInProgress) {
+          await answerCallback(cb.id, "Reset already running...", env, true);
+          break;
+        }
+        await answerCallback(cb.id, "Creating backup & resetting...", env);
+        await executeFullBackupAndReset(chatId, msgId, env);
+      }
       break;
     }
 
@@ -400,6 +464,135 @@ async function handleCallback(cb, env, roles) {
   }
 
   await Promise.allSettled(bgTasks);
+}
+
+// ===================== TRIPLE-CHECK RESET & FULL BACKUP ENGINE =====================
+async function sendResetStep1(chatId, msgId, env) {
+  const countRes = await env.DB.prepare("SELECT COUNT(*) as c FROM accounts").first();
+  const totalIds = Number(countRes?.c || 0);
+
+  const msg = [
+    `⚠️ <b>RESET ALL — CHECK 1 / 3</b>`,
+    `━━━━━━━━━━━━━━━━━━`,
+    `This will permanently delete ALL data from the database:`,
+    `• Total IDs: <b>${totalIds}</b>`,
+    `• Lists affected: My Personal, Partner Personal, Stock, Solds, Unverified, Sellers`,
+    `• Backup: Full <b>.csv (Excel)</b> file will be sent before wiping.`,
+    ``,
+    `Do you want to proceed?`,
+  ].join("\n");
+
+  const buttons = [
+    [{ text: "✅ Yes, Continue (1/3)", callback_data: "reset:step2" }],
+    [{ text: "❌ Cancel", callback_data: "reset:cancel" }],
+  ];
+
+  if (msgId) await editTelegramText(chatId, msgId, msg, buttons, env);
+  else await sendTelegram(chatId, msg, env, buttons);
+}
+
+async function executeFullBackupAndReset(chatId, msgId, env) {
+  resetInProgress = true;
+  try {
+    await editTelegramText(chatId, msgId, "⏳ <b>Generating full backup &amp; resetting database...</b>", [], env);
+
+    const [accRes, ledRes] = await env.DB.batch([
+      env.DB.prepare("SELECT * FROM accounts ORDER BY id ASC"),
+      env.DB.prepare("SELECT * FROM ledger ORDER BY id ASC"),
+    ]);
+
+    const accounts = accRes?.results || [];
+    const ledgerRows = ledRes?.results || [];
+
+    // 1. Pehle Full Backup File Banao & Send Karo (Data Udane Se Pehle!)
+    if (accounts.length > 0 || ledgerRows.length > 0) {
+      const csvEsc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const passes = await Promise.all(accounts.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+
+      const lines = [
+        ["ID", "USERNAME", "PASSWORD", "MAIL", "M-NO", "BUCKET", "SELLER/SOURCE", "STATUS", "REVERIFY COUNT", "SOLD DAYS", "ADDED TIME (IST)", "GUARANTEE END (IST)", "ADDED BY"].map(csvEsc).join(","),
+      ];
+
+      accounts.forEach((r, i) => {
+        lines.push([
+          r.id,
+          r.username,
+          passes[i],
+          r.email || "",
+          r.phone || "",
+          resolveBucket(r).toUpperCase(),
+          detectSellerName(r.supplier) || "FREE ADHAR",
+          r.status || "verified",
+          r.reverify_count || 0,
+          r.guarantee_days || 0,
+          formatIST(r.created_at),
+          r.guarantee_end_at ? formatIST(r.guarantee_end_at) : "",
+          r.added_by || "",
+        ].map(csvEsc).join(","));
+      });
+
+      if (ledgerRows.length > 0) {
+        lines.push("");
+        lines.push(["LEDGER_ID", "PERSON", "DELTA", "NOTE", "TIME (IST)"].map(csvEsc).join(","));
+        for (const l of ledgerRows) {
+          lines.push([l.id, l.person, l.delta, l.note || "", formatIST(l.created_at)].map(csvEsc).join(","));
+        }
+      }
+
+      const dateTag = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const filename = `JarviisX_FULL_BACKUP_${dateTag}.csv`;
+      const caption = `📦 Full Backup Before Reset\n• Total IDs: ${accounts.length}\n• Time: ${formatIST(Date.now())}`;
+
+      const uploaded = await sendDocument(chatId, "\uFEFF" + lines.join("\n"), filename, caption, env);
+      if (!uploaded) {
+        await editTelegramText(
+          chatId, msgId,
+          "❌ <b>Backup upload failed!</b>\nReset has been <b>ABORTED</b> to keep your data safe. Please try again.",
+          [[{ text: "🏠 MENU", callback_data: "menu:main" }]],
+          env
+        );
+        return;
+      }
+    }
+
+    // 2. Backup Confirm Ho Gaya -> Ab Saara Data Wipe Karo & ID Counter #1 Par Reset Karo!
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM accounts"),
+      env.DB.prepare("DELETE FROM ledger"),
+      env.DB.prepare("DELETE FROM chat_history"),
+      env.DB.prepare("DELETE FROM processed_messages"),
+    ]);
+    await env.DB.prepare("DELETE FROM sqlite_sequence").run().catch(() => {});
+
+    // 3. RAM Cache Saaf Karo
+    seenRam.clear();
+    historyRam.clear();
+    trackModeRam.clear();
+    sellerAddRam.clear();
+    recentIdsRam = null;
+
+    const doneMsg = [
+      `✅ <b>RESET ALL COMPLETE!</b>`,
+      `━━━━━━━━━━━━━━━━━━`,
+      accounts.length > 0
+        ? `📦 Full backup file sent above (<b>${accounts.length} IDs</b>)`
+        : `📦 Database was already empty (no backup file needed)`,
+      `🗑️ All IDs, records &amp; chat history deleted.`,
+      `🔢 Next ID will start fresh from <b>#1</b>.`,
+    ].join("\n");
+
+    await editTelegramText(chatId, msgId, doneMsg, [[{ text: "🏠 MENU", callback_data: "menu:main" }]], env);
+  } catch (err) {
+    console.error("Reset Error:", err);
+    await editTelegramText(
+      chatId, msgId,
+      "⚠️ <b>Reset encountered an error.</b> Check database status before retrying.",
+      [[{ text: "🏠 MENU", callback_data: "menu:main" }]],
+      env
+    );
+  } finally {
+    resetInProgress = false;
+  }
 }
 
 // ===================== VOICE TRANSCRIPTION (GROQ WHISPER) =====================
@@ -738,10 +931,9 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
 
   const allowedBuckets = isAdmin ? "stock/my_personal/partner_personal/sold/unverified" : "stock/sold/unverified";
 
-  const systemPrompt = `You are Jarviis, an ultra-intelligent, charismatic AI companion & ID Manager.
+  const systemPrompt = `You are Jarviis, an ultra-intelligent, charismatic AI companion & ID Manager powered by Gemini 4 Hydrogen.
 You understand ANY language or vibe (English, Hindi, Hinglish, Bhojpuri, funny, savage, respectful, professional).
 ACTIVE PERSONA / TONE SETTING: ${userTone}
-(For general chat/questions, follow the ACTIVE PERSONA and mirror the user's requested language, slang, and mood naturally!)
 
 Configured Sellers (ONLY these 4): HARDIK, MANISH, ANUJ, RAKESH. If not one of these 4, use FREE ADHAR.
 
@@ -791,7 +983,7 @@ BUCKET: <${allowedBuckets}>
 ACTION: DELETE_ID
 IDS: <comma-separated IDs>
 
-10. User wants you to switch/save a new speaking language, tone, or personality ("Hindi me baat kar", "Hinglish bolo", "Bhojpuri me bol", "savage bhai ban ja", "English only"):
+10. User wants you to switch/save a new speaking language, tone, or personality:
 ACTION: SET_TONE
 TONE: <clear 1-line description of the new language & tone>
 REPLY: <Reply right now in that exact new language/tone confirming!>
@@ -801,7 +993,6 @@ REPLY: <Write ONLY your smart, natural reply in the user's requested language & 
 
   let lastErr = "";
 
-  // -------- ENGINE 1: GOOGLE GEMINI (WITH 4.5s ANTI-HANG TIMEOUT + AUTO-COOLDOWN!) --------
   if (env.GEMINI_API_KEY) {
     const geminiPlan = [
       { id: "gemini-4-hydrogen", thinking: "LOW", timeout: 4500 },
@@ -822,10 +1013,7 @@ REPLY: <Write ONLY your smart, natural reply in the user's requested language & 
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               contents: [{ role: "user", parts: [{ text: fullPrompt }] }],
-              generationConfig: {
-                thinkingConfig: { thinkingLevel: m.thinking },
-                maxOutputTokens: 1024,
-              },
+              generationConfig: { thinkingConfig: { thinkingLevel: m.thinking }, maxOutputTokens: 1024 },
             }),
           },
           m.timeout
@@ -841,14 +1029,12 @@ REPLY: <Write ONLY your smart, natural reply in the user's requested language & 
           setModelCooldown(m.id, res.status === 404 ? 60 : 3);
         }
       } catch {
-        // Timeout ya network stall -> 3 min cooldown taaki agle msg instant chalein!
         lastErr = `${m.id} (timeout)`;
         setModelCooldown(m.id, 3);
       }
     }
   }
 
-  // -------- ENGINE 2: GROQ FAILOVER (0.3s ULTRA-FAST!) --------
   if (env.GROQ_API_KEY) {
     const groqModels = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
     const messages = [{ role: "system", content: systemPrompt }, ...hist, { role: "user", content: userMessage }];
@@ -1631,6 +1817,7 @@ async function buildMainMenu(env, isAdmin) {
           { text: "📱 NUMBER TRACK", callback_data: "track:number" },
           { text: "📧 GMAIL TRACK", callback_data: "track:gmail" },
         ],
+        [{ text: "⚠️ RESET ALL", callback_data: "reset:step1" }],
       ]
     : [
         [
@@ -1809,6 +1996,22 @@ async function sendTelegram(chatId, htmlText, env, inlineButtons = null) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+  }
+}
+
+async function sendDocument(chatId, content, filename, caption, env) {
+  try {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("document", new Blob([content], { type: "text/csv;charset=utf-8" }), filename);
+    form.append("caption", caption);
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/sendDocument`, {
+      method: "POST",
+      body: form,
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 
