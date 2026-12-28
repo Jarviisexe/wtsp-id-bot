@@ -21,7 +21,7 @@ const FX_THUMBS = "5107584321108051014";
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX Clean-Pre + NotActive + SellerVerify Live!", { status: 200 });
+      return new Response("JarviisX Ultra-Clean (Individual-Copy + NotActive) Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -130,7 +130,6 @@ async function ensureSchema(env) {
     "UPDATE accounts SET supplier = 'UNKNOWN' WHERE supplier IS NULL OR TRIM(supplier) = '' OR UPPER(supplier) NOT IN ('HARDIK', 'MANISH', 'ANUJ', 'RAKESH', 'UNKNOWN')"
   ).run().catch(() => {});
 
-  // One-time migration: Move existing unsorted STOCK/verified IDs into NOT ACTIVE!
   const migFlag = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = 'mig_not_active_v1'").first().catch(() => null);
   if (!migFlag) {
     await env.DB.prepare(
@@ -196,13 +195,7 @@ async function executeUndoLast(fromId, chatId, env) {
 // ===================== CLEAR ALL CHAT (ZERO BOUNCE-BACK!) =====================
 async function executeClearChat(chatId, anchorMsgId, isAdmin, env) {
   const { msg, buttons } = await buildMainMenu(env, isAdmin);
-  const freshMenuId = await sendTelegram(
-    chatId,
-    `✨ <b>Chat Cleared!</b>\n\n${msg}`,
-    env,
-    buttons,
-    FX_CONFETTI
-  );
+  const freshMenuId = await sendTelegram(chatId, `✨ <b>Chat Cleared!</b>\n\n${msg}`, env, buttons, FX_CONFETTI);
 
   const deleteFrom = freshMenuId ? freshMenuId - 1 : (anchorMsgId || 0);
   if (deleteFrom > 0) {
@@ -238,6 +231,65 @@ function footerRow(includeUndo = false) {
   return includeUndo
     ? [{ text: "↩️ UNDO", callback_data: "undo:last" }, { text: "🧹 CLEAR", callback_data: "chat:clear" }, { text: "🏠 MENU", callback_data: "menu:main" }]
     : [{ text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }, { text: "🏠 MENU", callback_data: "menu:main" }];
+}
+
+// ===================== UNIVERSAL ALIGNED LINES (NO <pre>, INDIVIDUAL 1-TAP COPY!) =====================
+// Figure space (\u2007) aligns cleanly on both monospace & proportional fonts, with ZERO COPY CODE bars!
+function formatAlignedLines(r, plainPass) {
+  const F = "\u2007";
+  const NB = "\u00A0";
+  const L_USER   = `<code>USERNAME -</code>${NB}`;
+  const L_PASS   = `<code>PASSWORD -</code>${NB}`;
+  const L_MAIL   = `<code>MAIL${F}${F}${F}${F}${NB}-</code>${NB}`;
+  const L_MNO    = `<code>M-NO${F}${F}${F}${F}${NB}-</code>${NB}`;
+  const L_SELLER = `<code>SELLER${F}${F}${NB}-</code>${NB}`;
+
+  const mailVal = r.email ? `<code>${escapeHtml(r.email)}</code>` : "—";
+  const phoneVal = r.phone ? `<code>${escapeHtml(r.phone)}</code>` : "—";
+  const subTxt = r.sub_user ? `${NB}${NB}<b>USER - ${escapeHtml(r.sub_user)}</b>` : "";
+
+  return [
+    `${L_USER}<code>${escapeHtml(r.username)}</code>`,
+    `${L_PASS}<code>${escapeHtml(plainPass)}</code>`,
+    `${L_MAIL}${mailVal}`,
+    `${L_MNO}${phoneVal}${subTxt}`,
+    `${L_SELLER}<code>${escapeHtml(normalizeSeller(r.supplier))}</code>`,
+  ];
+}
+
+function formatMenuStatsLines(entries) {
+  const F = "\u2007";
+  const NB = "\u00A0";
+  const maxLen = Math.max(...entries.map(([k]) => k.length));
+  return entries.map(([label, val]) => {
+    const pad = F.repeat(Math.max(0, maxLen - label.length));
+    return `<code>${escapeHtml(label)}${pad}${NB}-</code>${NB}<b>${val}</b>`;
+  });
+}
+
+function formatSellerQuotaCard(r, plainPass) {
+  const b = resolveBucket(r);
+  let badge = "⏳ NOT ACTIVE";
+  if (b === "unverified") badge = "❌ UNVERIFIED";
+  else if (b === "stock") badge = "🟢 STOCK";
+  else if (b === "sold") badge = "🤝 SOLD";
+  return [`🆔 <b>#${r.id}</b> • <b>${badge}</b>`, ...formatAlignedLines(r, plainPass)].join("\n");
+}
+
+function formatIdCard(r, plainPass, now, isAdmin) {
+  const bucket = resolveBucket(r);
+  let badge = "⏳ NOT ACTIVE";
+  if (bucket === "my_personal") badge = "👤 MY PERSONAL";
+  else if (bucket === "partner_personal") badge = isAdmin ? "👥 PARTNER PERSONAL" : "👤 PERSONAL";
+  else if (bucket === "stock") badge = "🟢 STOCK";
+  else if (bucket === "unverified") badge = "❌ UNVERIFIED";
+  else if (bucket === "sold") {
+    const gTxt = r.guarantee_end_at
+      ? (r.guarantee_end_at > now ? `⏳ ${timeLeft(r.guarantee_end_at, now)}` : "🔴 Exp")
+      : (r.guarantee_days > 0 ? `${r.guarantee_days}d` : "No G.");
+    badge = `🤝 SOLD (${gTxt})`;
+  }
+  return [`🆔 <b>#${r.id}</b> • <b>${badge}</b>`, ...formatAlignedLines(r, plainPass)].join("\n");
 }
 
 // ===================== MAIN UPDATE ROUTER =====================
@@ -423,21 +475,17 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
   if (/^(\/stock|stock|\/verified|verified)$/i.test(text)) return sendSellerQuotaList(sellerName, "stock", 0, chatId, env);
   if (/^(\/unverified|unverified)$/i.test(text)) return sendSellerQuotaList(sellerName, "unverified", 0, chatId, env);
 
-  // Check agar Seller ne Verification ke baad "username \n password" (ya "username password") bheja hai!
   const lines = text.split(/\r?\n/).map((l) =>
     l.replace(/^(?:USERNAME|USER|PASSWORD|PASS|MAIL|EMAIL|GMAIL|M-NO|MNO|NOM|NO|NUMBER|MOBILE|SELLER)\s*[-:]\s*/i, "").trim()
   ).filter(Boolean);
 
-  let candUser = null;
-  let candPass = null;
+  let candUser = null, candPass = null;
   if (lines.length >= 2 && !/\s/.test(lines[0]) && !/\s/.test(lines[1])) {
-    candUser = lines[0];
-    candPass = lines[1];
+    candUser = lines[0]; candPass = lines[1];
   } else if (lines.length === 1) {
     const toks = lines[0].split(/\s+/);
     if (toks.length === 2 && !/^(?:no|num|number|phone|mail|email|search|find)$/i.test(toks[0])) {
-      candUser = toks[0];
-      candPass = toks[1];
+      candUser = toks[0]; candPass = toks[1];
     }
   }
 
@@ -450,7 +498,6 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
       if (resolveBucket(row) === "sold") {
         return sendTelegram(chatId, `⚠️ <b>ID #${row.id}</b> (<code>${escapeHtml(row.username)}</code>) is already <b>SOLD</b>.`, env, [[{ text: "🏠 MENU", callback_data: "qmenu:main" }]]);
       }
-      // Pending updated password temporarily save karo (agar Seller ne verification pe change kiya ho!)
       await env.DB.prepare("INSERT OR REPLACE INTO bot_meta (k, v) VALUES (?, ?)")
         .bind(`qpw_${sellerName}_${row.id}`, candPass)
         .run();
@@ -469,7 +516,6 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
     return sendTelegram(chatId, `📭 Username <code>${escapeHtml(candUser)}</code> not found in your <b>${sellerName}</b> quota.`, env, [[{ text: "🏠 MENU", callback_data: "qmenu:main" }]]);
   }
 
-  // Otherwise normal Search strictly inside Seller's quota!
   const q = text.replace(/^(?:no|num|number|phone|mail|email|search|find)\s+/i, "").trim();
   const res = /^\d{4,6}$/.test(q)
     ? await env.DB.prepare(
@@ -483,7 +529,6 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
   if (!rows.length) return sendTelegram(chatId, `📭 No IDs found in your quota for <code>${escapeHtml(q)}</code>.`, env, [[{ text: "🏠 MENU", callback_data: "qmenu:main" }]]);
 
   const passes = await Promise.all(rows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-
   if (rows.length === 1) {
     const r = rows[0];
     const btns = resolveBucket(r) === "sold"
@@ -542,7 +587,6 @@ async function applySellerStatusUpdate(sellerName, targetBucket, id, chatId, msg
 
   await editTelegramText(chatId, msgId, `${doneLabel}\n\n${card}`, [[{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }, { text: "🏠 MENU", callback_data: "qmenu:main" }]], env);
 
-  // Admin ko INSTANT ALERT sirf jab Seller STOCK par click kare! (Unverified ka alert nahi)
   if (targetBucket === "stock" && roles.adminId) {
     const adminCard = formatIdCard(updated, plainPass, now, true);
     await sendTelegram(
@@ -568,11 +612,19 @@ async function sendSellerQuotaMenu(sellerName, chatId, env, prefix = "", effectI
     else if (b === "stock" || b === "sold") stock++;
   }
 
+  const statsLines = formatMenuStatsLines([
+    ["ALL LIST", rows.length],
+    ["NOT ACTIVE", notAct],
+    ["STOCK", stock],
+    ["UNVERIFIED", unv],
+  ]);
+
   return sendTelegram(chatId, `${prefix}` + [
     `⚡ <b>${sellerName} QUOTA PANEL</b>`,
     `━━━━━━━━━━━━━━━━━━`,
-    `<pre>ALL LIST    - ${rows.length}\nNOT ACTIVE  - ${notAct}\nSTOCK       - ${stock}\nUNVERIFIED  - ${unv}</pre>`,
-    `<i>Send <b>username + password</b> to verify &amp; move to STOCK, or tap a list:</i>`,
+    ...statsLines,
+    `━━━━━━━━━━━━━━━━━━`,
+    `<i>Send <b>username + password</b> to verify &amp; move to STOCK:</i>`,
   ].join("\n"), env, [
     [{ text: `📋 ALL LIST (${rows.length})`, callback_data: "qlist:all:0" }, { text: `⏳ NOT ACTIVE (${notAct})`, callback_data: "qlist:not_active:0" }],
     [{ text: `🟢 STOCK (${stock})`, callback_data: "qlist:stock:0" }, { text: `❌ UNVERIFIED (${unv})`, callback_data: "qlist:unverified:0" }],
@@ -581,7 +633,7 @@ async function sendSellerQuotaMenu(sellerName, chatId, env, prefix = "", effectI
 }
 
 async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
-  const limit = 8;
+  const limit = 10;
   let filterSql = "", title = `📋 ${sellerName} — ALL LIST`;
   if (mode === "not_active") {
     filterSql = " AND (category = 'not_active' OR status = 'not_active') AND status != 'unverified' AND category NOT IN ('sold', 'unverified') AND shared_with IS NULL";
@@ -604,18 +656,17 @@ async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
   if (!results.length) return sendTelegram(chatId, `<b>${title}</b>\n━━━━━━━━━━━━━━━━━━\n📭 No IDs in this list.`, env, [[{ text: "🏠 MENU", callback_data: "qmenu:main" }]]);
 
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-  const cards = results.map((r, i) => formatSellerQuotaCard(r, passes[i])).join("\n\n");
-
   const navRow = [];
   if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `qlist:${mode}:${Math.max(0, offset - limit)}` });
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `qlist:${mode}:${offset + limit}` });
   navRow.push({ text: "🏠 MENU", callback_data: "qmenu:main" });
 
-  await sendTelegram(
+  await sendChunkedCards(
     chatId,
-    `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000),
-    env,
-    [navRow, [{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }]]
+    `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
+    results.map((r, i) => formatSellerQuotaCard(r, passes[i])),
+    [navRow, [{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }]],
+    env
   );
 }
 
@@ -728,44 +779,6 @@ async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, is
   await editTelegramText(chatId, menuMsgId, lines.join("\n").slice(0, 4000), jumpBtns, env);
 }
 
-// ===================== UNIVERSAL PIXEL-STRAIGHT <pre> CARD FORMAT =====================
-function formatAlignedPre(r, plainPass) {
-  const subTxt = r.sub_user ? `  USER - ${r.sub_user}` : "";
-  const rows = [
-    `USERNAME - ${r.username}`,
-    `PASSWORD - ${plainPass}`,
-    `MAIL     - ${r.email || "—"}`,
-    `M-NO     - ${r.phone || "—"}${subTxt}`,
-    `SELLER   - ${normalizeSeller(r.supplier)}`,
-  ];
-  return `<pre>${escapeHtml(rows.join("\n"))}</pre>`;
-}
-
-function formatSellerQuotaCard(r, plainPass) {
-  const b = resolveBucket(r);
-  let badge = "⏳ NOT ACTIVE";
-  if (b === "unverified") badge = "❌ UNVERIFIED";
-  else if (b === "stock") badge = "🟢 STOCK";
-  else if (b === "sold") badge = "🤝 SOLD";
-  return `🆔 <b>#${r.id}</b>  •  <b>${badge}</b>\n${formatAlignedPre(r, plainPass)}`;
-}
-
-function formatIdCard(r, plainPass, now, isAdmin) {
-  const bucket = resolveBucket(r);
-  let badge = "⏳ NOT ACTIVE";
-  if (bucket === "my_personal") badge = "👤 MY PERSONAL";
-  else if (bucket === "partner_personal") badge = isAdmin ? "👥 PARTNER PERSONAL" : "👤 PERSONAL";
-  else if (bucket === "stock") badge = "🟢 STOCK";
-  else if (bucket === "unverified") badge = "❌ UNVERIFIED";
-  else if (bucket === "sold") {
-    const gTxt = r.guarantee_end_at
-      ? (r.guarantee_end_at > now ? `⏳ ${timeLeft(r.guarantee_end_at, now)} left` : "🔴 Expired")
-      : (r.guarantee_days > 0 ? `${r.guarantee_days}d` : "No G.");
-    badge = `🤝 SOLD (${gTxt})`;
-  }
-  return `🆔 <b>#${r.id}</b>  •  <b>${badge}</b>\n${formatAlignedPre(r, plainPass)}`;
-}
-
 // ===================== CLICKABLE BUTTONS HANDLER =====================
 async function handleCallback(cb, env, roles) {
   const fromId = String(cb.from?.id || "");
@@ -787,10 +800,8 @@ async function handleCallback(cb, env, roles) {
     if (cmd === "qmenu") { await answerCallback(cb.id, "Menu", env); await sendSellerQuotaMenu(sellerScope, chatId, env); }
     else if (cmd === "qlist") { await answerCallback(cb.id, "Loading...", env); await sendSellerQuotaList(sellerScope, parts[1] || "all", Number(parts[2]) || 0, chatId, env); }
     else if (cmd === "qset") {
-      const targetBucket = parts[1];
-      const id = Number(parts[2]);
-      await answerCallback(cb.id, targetBucket === "stock" ? "Moving to STOCK..." : "Marking Unverified...", env);
-      await applySellerStatusUpdate(sellerScope, targetBucket, id, chatId, msgId, roles, env);
+      await answerCallback(cb.id, parts[1] === "stock" ? "Moving to STOCK..." : "Marking Unverified...", env);
+      await applySellerStatusUpdate(sellerScope, parts[1], Number(parts[2]), chatId, msgId, roles, env);
     } else if (cmd === "qclear") {
       await answerCallback(cb.id, "Clearing...", env);
       await executeSellerClearChat(chatId, msgId, sellerScope, env);
@@ -818,9 +829,8 @@ async function handleCallback(cb, env, roles) {
     case "pb": {
       const action = parts[1];
       if (action === "sold") {
-        const days = Number(parts[2]) || 1;
-        await answerCallback(cb.id, `Saving as SOLD (${days}d)...`, env);
-        await commitPendingBatch(fromId, chatId, msgId, parts[3], "sold", days, isAdmin, roles, env, bgTasks);
+        await answerCallback(cb.id, `Saving as SOLD (${parts[2]}d)...`, env);
+        await commitPendingBatch(fromId, chatId, msgId, parts[3], "sold", Number(parts[2]) || 1, isAdmin, roles, env, bgTasks);
       } else if (action === "askdays") {
         const tok = parts[2];
         await answerCallback(cb.id, "Select Days", env);
@@ -1227,7 +1237,7 @@ async function transcribeVoice(fileId, env) {
   }
 }
 
-// ===================== MANUAL SELLER BATCH PARSER (DEFAULT → NOT ACTIVE!) =====================
+// ===================== MANUAL SELLER BATCH PARSER =====================
 function parseManualSellerBatch(text, sellerName, isAdmin) {
   const smart = parseSmartBlocks(text, isAdmin);
   if (smart && smart.items?.length) {
@@ -1276,7 +1286,7 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
   return { action: "ADD_BULK", items: items.slice(0, 30), soldDays: 0, fromSellerAdd: sellerName };
 }
 
-// ===================== SMART BLOCK PARSER (DEFAULT → NOT ACTIVE!) =====================
+// ===================== SMART BLOCK PARSER =====================
 function parseSmartBlocks(text, isAdmin) {
   const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!rawLines.length) return null;
@@ -1317,8 +1327,7 @@ function parseSmartBlocks(text, isAdmin) {
         const isUnv = /^unv/i.test(inlineTag);
         const isVer = /^(?:ver|rev)/i.test(inlineTag) || /reverify|reverified/i.test(rawTag);
         const { supplier, sub_user } = parseSellerAndSubUser(rawTag);
-        const cat = isUnv ? "unverified" : (isVer ? "stock" : "not_active");
-        items.push({ username: u, password: pMatch[1], email, phone: phoneMatch[1], supplier, sub_user, status: isUnv ? "unverified" : (isVer ? "verified" : "not_active"), category: cat });
+        items.push({ username: u, password: pMatch[1], email, phone: phoneMatch[1], supplier, sub_user, status: isUnv ? "unverified" : (isVer ? "verified" : "not_active"), category: isUnv ? "unverified" : (isVer ? "stock" : "not_active") });
         i += 3;
       }
     }
@@ -1341,8 +1350,7 @@ function parseSmartBlocks(text, isAdmin) {
         const isUnv = /^unv/i.test(inlineTag);
         const isVer = /^(?:ver|rev)/i.test(inlineTag) || /reverify|reverified/i.test(rawTag);
         const { supplier, sub_user } = parseSellerAndSubUser(rawTag);
-        const cat = isUnv ? "unverified" : (isVer ? "stock" : "not_active");
-        items.push({ username: u, password: pMatch[1], email: null, phone: phoneMatch ? phoneMatch[1] : null, supplier, sub_user, status: isUnv ? "unverified" : (isVer ? "verified" : "not_active"), category: cat });
+        items.push({ username: u, password: pMatch[1], email: null, phone: phoneMatch ? phoneMatch[1] : null, supplier, sub_user, status: isUnv ? "unverified" : (isVer ? "verified" : "not_active"), category: isUnv ? "unverified" : (isVer ? "stock" : "not_active") });
         i += 2;
       }
     }
@@ -1533,7 +1541,7 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
 ACTIVE PERSONA / TONE SETTING: ${userTone}
 
 Sellers: HARDIK, MANISH, ANUJ, RAKESH, UNKNOWN.
-Default bucket for new IDs is "not_active" (unless user says stock/sold/personal/unverified).
+Default bucket for new IDs is "not_active" (unless user explicitly says stock/sold/personal/unverified).
 "BY HARDIK/SEETARAM" => SELLER=HARDIK, SUB_USER=SEETARAM. Otherwise UNKNOWN.
 
 LIVE DATABASE SNAPSHOT:
@@ -1741,7 +1749,7 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       if (results.length <= 3) {
         for (let i = 0; i < results.length; i++) await sendTelegram(chatId, formatIdCard(results[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(results[i].id), isAdmin, false));
       } else {
-        await sendChunkedCards(chatId, `🔍 <b>SEARCH RESULTS (${results.length}) — "${escapeHtml(q)}"</b>\n━━━━━━━━━━━━━━━━━━\n\n`, results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)), [footerRow(false)], env);
+        await sendChunkedCards(chatId, `🔍 <b>SEARCH (${results.length}) — "${escapeHtml(q)}"</b>\n━━━━━━━━━━━━━━━━━━\n\n`, results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)), [footerRow(false)], env);
       }
       return;
     }
@@ -1794,7 +1802,7 @@ async function buildSellersMenu(env, isAdmin) {
     msg: [
       `🏷️ <b>SELLERS</b>`,
       `━━━━━━━━━━━━━━━━━━`,
-      ...SELLERS_LIST.map((s) => `${s === "UNKNOWN" ? "❓" : "👤"} <b>${s}</b> ▸ Total: <b>${counts[s].total}</b> (⏳ ${counts[s].na} | 🟢 ${counts[s].stock} | 🤝 ${counts[s].sold} | ❌ ${counts[s].unv})`),
+      ...SELLERS_LIST.map((s) => `${s === "UNKNOWN" ? "❓" : "👤"} <b>${s}</b> ▸ <b>${counts[s].total}</b> (⏳ ${counts[s].na} | 🟢 ${counts[s].stock} | 🤝 ${counts[s].sold} | ❌ ${counts[s].unv})`),
       `━━━━━━━━━━━━━━━━━━`,
       `<i>Select a seller:</i>`,
     ].join("\n"),
@@ -1818,10 +1826,20 @@ async function sendSellerHub(sellerName, chatId, isAdmin, env) {
     if (b === "not_active") na++; else if (b === "stock") stock++; else if (b === "sold") sold++; else if (b === "unverified") unv++; else pers++;
   }
 
+  const statEntries = [
+    ["TOTAL", rows.length],
+    ["NOT ACTIVE", na],
+    ["STOCK", stock],
+    ["SOLDS", sold],
+    ["UNVERIFIED", unv],
+  ];
+  if (pers > 0) statEntries.push(["PERSONAL", pers]);
+
   return sendTelegram(chatId, [
     `${seller === "UNKNOWN" ? "❓" : "🏷️"} <b>SELLER: ${escapeHtml(seller)}</b>`,
     `━━━━━━━━━━━━━━━━━━`,
-    `<pre>TOTAL      - ${rows.length}\nNOT ACTIVE - ${na}\nSTOCK      - ${stock}\nSOLDS      - ${sold}\nUNVERIFIED - ${unv}${pers > 0 ? `\nPERSONAL   - ${pers}` : ""}</pre>`,
+    ...formatMenuStatsLines(statEntries),
+    `━━━━━━━━━━━━━━━━━━`,
   ].join("\n"), env, [
     [{ text: `⏳ NOT ACTIVE (${na})`, callback_data: `slist:${seller}:not_active:0` }, { text: `🟢 STOCK (${stock})`, callback_data: `slist:${seller}:stock:0` }],
     [{ text: `🤝 SOLDS (${sold})`, callback_data: `slist:${seller}:sold:0` }, { text: `❌ UNVERIFIED (${unv})`, callback_data: `slist:${seller}:unverified:0` }],
@@ -1832,7 +1850,7 @@ async function sendSellerHub(sellerName, chatId, isAdmin, env) {
 
 async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin, env) {
   const seller = normalizeSeller(sellerName);
-  const now = Date.now(), limit = 8;
+  const now = Date.now(), limit = 10;
   const privacySql = isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')";
 
   let filterSql = "", title = `🏷️ ${seller} — ALL`;
@@ -1863,13 +1881,18 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
     ]);
   }
 
-  const cards = results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n");
   const navRow = [];
   if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `slist:${seller}:${bucket}:${Math.max(0, offset - limit)}` });
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `slist:${seller}:${bucket}:${offset + limit}` });
   navRow.push({ text: `⬅️ ${seller}`, callback_data: `sview:${seller}` });
 
-  return sendTelegram(chatId, `<b>${escapeHtml(title)} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000), env, [navRow, footerRow(false)]);
+  return sendChunkedCards(
+    chatId,
+    `<b>${escapeHtml(title)} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
+    results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)),
+    [navRow, footerRow(false)],
+    env
+  );
 }
 
 // ===================== BUCKET / SOLD / SELLER ACTIONS =====================
@@ -1973,7 +1996,7 @@ async function applyBucketChange(ids, bucket, chatId, msgId, fromId, isAdmin, ro
 
 // ===================== LISTS, TRACKERS & MAIN MENU =====================
 async function sendBucketList(bucket, offset, chatId, isAdmin, env) {
-  const now = Date.now(), limit = 8;
+  const now = Date.now(), limit = 10;
   if (!isAdmin && (bucket === "my_personal" || bucket === "personal")) bucket = "partner_personal";
 
   let where = "1=1", title = "🟢 STOCK";
@@ -1996,13 +2019,18 @@ async function sendBucketList(bucket, offset, chatId, isAdmin, env) {
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   if (results.length === 1 && offset === 0) return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, buildIdCardButtons(String(results[0].id), isAdmin, false));
 
-  const cards = results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n");
   const navRow = [];
   if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `list:${bucket}:${Math.max(0, offset - limit)}` });
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `list:${bucket}:${offset + limit}` });
   const btnRows = navRow.length ? [navRow, footerRow(false)] : [footerRow(false)];
 
-  return sendTelegram(chatId, `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n${cards}`.slice(0, 4000), env, btnRows);
+  return sendChunkedCards(
+    chatId,
+    `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
+    results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)),
+    btnRows,
+    env
+  );
 }
 
 async function openTracker(mode, chatId, fromId, isAdmin, env) {
@@ -2078,13 +2106,28 @@ async function buildMainMenu(env, isAdmin) {
     ? [
         `⚡ <b>JARVIIS CONTROL MENU</b>`,
         `━━━━━━━━━━━━━━━━━━`,
-        `<pre>MY PERSONAL      - ${myPers}\nPARTNER PERSONAL - ${partPers}\nNOT ACTIVE       - ${na}\nSTOCK            - ${stock}\nSOLDS            - ${sold}\nUNVERIFIED       - ${unv}</pre>`,
+        ...formatMenuStatsLines([
+          ["MY PERSONAL", myPers],
+          ["PARTNER PERSONAL", partPers],
+          ["NOT ACTIVE", na],
+          ["STOCK", stock],
+          ["SOLDS", sold],
+          ["UNVERIFIED", unv],
+        ]),
+        `━━━━━━━━━━━━━━━━━━`,
         `<i>Paste up to 20+ IDs for auto-sort, or tap an option:</i>`,
       ].join("\n")
     : [
         `⚡ <b>JARVIIS CONTROL MENU</b>`,
         `━━━━━━━━━━━━━━━━━━`,
-        `<pre>PERSONAL   - ${partPers}\nNOT ACTIVE - ${na}\nSTOCK      - ${stock}\nSOLDS      - ${sold}\nUNVERIFIED - ${unv}</pre>`,
+        ...formatMenuStatsLines([
+          ["PERSONAL", partPers],
+          ["NOT ACTIVE", na],
+          ["STOCK", stock],
+          ["SOLDS", sold],
+          ["UNVERIFIED", unv],
+        ]),
+        `━━━━━━━━━━━━━━━━━━`,
         `<i>Paste up to 20+ IDs for auto-sort, or tap an option:</i>`,
       ].join("\n");
 
