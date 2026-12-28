@@ -4,6 +4,7 @@ const historyRam = new Map();
 const toneRam = new Map();
 const trackModeRam = new Map();
 const sellerAddRam = new Map();
+const modelCooldown = new Map(); // Busy/Timeout models ko temporarily skip karne ke liye!
 let recentIdsRam = null;
 let migrated = false;
 let commandsSet = false;
@@ -13,7 +14,7 @@ const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH"];
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX (Gemini-4-Hydrogen + Dynamic-Tone + Sellers) Live!", { status: 200 });
+      return new Response("JarviisX Anti-Hang Edition (Hydrogen + Helium + Groq) Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -33,6 +34,26 @@ export default {
     ctx.waitUntil(runMorningAlert(env));
   },
 };
+
+// ===================== TIMEOUT FETCH HELPER (ANTI-HANG!) =====================
+async function fetchWithTimeout(url, options, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isModelOnCooldown(modelName) {
+  const until = modelCooldown.get(modelName) || 0;
+  return Date.now() < until;
+}
+
+function setModelCooldown(modelName, minutes) {
+  modelCooldown.set(modelName, Date.now() + minutes * 60000);
+}
 
 // ===================== SELLER NAME DETECTOR (CASE-INSENSITIVE) =====================
 function detectSellerName(str) {
@@ -90,6 +111,7 @@ async function ensureSchema(env) {
 // ===================== MAIN UPDATE ROUTER =====================
 async function handleUpdate(update, env) {
   const bgTasks = [];
+  let chatIdForErr = null;
   try {
     if (!migrated) {
       await ensureSchema(env);
@@ -108,6 +130,7 @@ async function handleUpdate(update, env) {
 
     const fromId = String(msg.from?.id || "");
     const chatId = msg.chat?.id;
+    chatIdForErr = chatId;
     const dedupId = `m_${msg.message_id}`;
 
     if (roles.allowed.length && !roles.allowed.includes(fromId)) {
@@ -205,7 +228,7 @@ async function handleUpdate(update, env) {
 
     trackModeRam.set(fromId, null);
 
-    // 5. Gemini 4 Hydrogen Primary Brain (+ Dynamic Tone/Language)
+    // 5. Anti-Hang Brain (Gemini 4 Hydrogen -> Helium -> Flash-Lite -> Groq)
     bgTasks.push(sendTyping(chatId, env));
     const intent = await askSmartBrain(text, fromId, isAdmin, env);
     await executeIntent(intent, chatId, fromId, isAdmin, roles, env, text, bgTasks);
@@ -214,6 +237,9 @@ async function handleUpdate(update, env) {
     if (String(err?.message || "").includes("no such")) {
       migrated = false;
       await ensureSchema(env);
+    }
+    if (chatIdForErr) {
+      await sendTelegram(chatIdForErr, "⚠️ Something glitched, please try once more.", env).catch(() => {});
     }
     console.error("Update Error:", err);
   }
@@ -390,11 +416,11 @@ async function transcribeVoice(fileId, env) {
     form.append("model", "whisper-large-v3-turbo");
     form.append("prompt", "English, Hinglish, username, password, mail, mobile number, personal, stock, sold, unverified, seller, Hardik, Manish, Anuj, Rakesh");
 
-    const gRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+    const gRes = await fetchWithTimeout("https://api.groq.com/openai/v1/audio/transcriptions", {
       method: "POST",
       headers: { Authorization: `Bearer ${env.GROQ_API_KEY}` },
       body: form,
-    });
+    }, 8000);
     if (!gRes.ok) return null;
     return ((await gRes.json())?.text || "").trim();
   } catch {
@@ -663,7 +689,7 @@ function tryLocalRegex(text, isAdmin) {
   return null;
 }
 
-// ===================== GEMINI 4 HYDROGEN BRAIN + DYNAMIC TONE =====================
+// ===================== ANTI-HANG MULTI-ENGINE AI BRAIN =====================
 async function getRecentDbSnapshot(env, isAdmin) {
   try {
     const now = Date.now();
@@ -712,7 +738,7 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
 
   const allowedBuckets = isAdmin ? "stock/my_personal/partner_personal/sold/unverified" : "stock/sold/unverified";
 
-  const systemPrompt = `You are Jarviis, an ultra-intelligent, charismatic AI companion & ID Manager powered by Gemini 4 Hydrogen.
+  const systemPrompt = `You are Jarviis, an ultra-intelligent, charismatic AI companion & ID Manager.
 You understand ANY language or vibe (English, Hindi, Hinglish, Bhojpuri, funny, savage, respectful, professional).
 ACTIVE PERSONA / TONE SETTING: ${userTone}
 (For general chat/questions, follow the ACTIVE PERSONA and mirror the user's requested language, slang, and mood naturally!)
@@ -765,7 +791,7 @@ BUCKET: <${allowedBuckets}>
 ACTION: DELETE_ID
 IDS: <comma-separated IDs>
 
-10. User wants you to switch/save a new speaking language, tone, or personality ("Hindi me baat kar", "Bhojpuri me bol", "savage bhai ban ja", "English only", "normal ho ja"):
+10. User wants you to switch/save a new speaking language, tone, or personality ("Hindi me baat kar", "Hinglish bolo", "Bhojpuri me bol", "savage bhai ban ja", "English only"):
 ACTION: SET_TONE
 TONE: <clear 1-line description of the new language & tone>
 REPLY: <Reply right now in that exact new language/tone confirming!>
@@ -775,60 +801,81 @@ REPLY: <Write ONLY your smart, natural reply in the user's requested language & 
 
   let lastErr = "";
 
-  // -------- ENGINE 1: GOOGLE GEMINI 4 HYDROGEN (PRIMARY!) --------
+  // -------- ENGINE 1: GOOGLE GEMINI (WITH 4.5s ANTI-HANG TIMEOUT + AUTO-COOLDOWN!) --------
   if (env.GEMINI_API_KEY) {
-    const geminiModels = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
+    const geminiPlan = [
+      { id: "gemini-4-hydrogen", thinking: "LOW", timeout: 4500 },
+      { id: "gemini-helium", thinking: "MINIMAL", timeout: 4500 },
+      { id: "gemini-3.8-flash", thinking: "LOW", timeout: 4000 },
+      { id: "gemini-3.5-flash-lite", thinking: "MINIMAL", timeout: 4000 },
+    ];
     const histText = hist.map((h) => `${h.role}: ${h.content}`).join("\n");
     const fullPrompt = `${systemPrompt}\n\nRecent Chat:\n${histText}\n\nUser: "${userMessage}"`;
 
-    for (const model of geminiModels) {
+    for (const m of geminiPlan) {
+      if (isModelOnCooldown(m.id)) continue;
       try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: fullPrompt }] }],
-            generationConfig: {
-              thinkingConfig: { thinkingLevel: "LOW" },
-            },
-          }),
-        });
+        const res = await fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent?key=${env.GEMINI_API_KEY}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: fullPrompt }] }],
+              generationConfig: {
+                thinkingConfig: { thinkingLevel: m.thinking },
+                maxOutputTokens: 1024,
+              },
+            }),
+          },
+          m.timeout
+        );
+
         if (res.ok) {
-          const raw = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+          const data = await res.json();
+          const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
           if (raw) return parseTextBrainOutput(raw);
+          setModelCooldown(m.id, 3);
         } else {
-          lastErr = `Gemini ${model} (${res.status})`;
+          lastErr = `${m.id} (${res.status})`;
+          setModelCooldown(m.id, res.status === 404 ? 60 : 3);
         }
       } catch {
-        lastErr = "Gemini network error";
+        // Timeout ya network stall -> 3 min cooldown taaki agle msg instant chalein!
+        lastErr = `${m.id} (timeout)`;
+        setModelCooldown(m.id, 3);
       }
     }
   }
 
-  // -------- ENGINE 2: GROQ FAILOVER --------
+  // -------- ENGINE 2: GROQ FAILOVER (0.3s ULTRA-FAST!) --------
   if (env.GROQ_API_KEY) {
     const groqModels = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
     const messages = [{ role: "system", content: systemPrompt }, ...hist, { role: "user", content: userMessage }];
 
     for (const model of groqModels) {
+      if (isModelOnCooldown(model)) continue;
       try {
         const body = { model, messages, temperature: 0.4, max_completion_tokens: 900 };
         if (model.includes("gpt-oss")) body.reasoning_effort = "low";
         else if (model.includes("qwen")) body.reasoning_effort = "none";
 
-        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        const res = await fetchWithTimeout("https://api.groq.com/openai/v1/chat/completions", {
           method: "POST",
           headers: { Authorization: `Bearer ${env.GROQ_API_KEY}`, "Content-Type": "application/json" },
           body: JSON.stringify(body),
-        });
+        }, 5000);
+
         if (res.ok) {
           const raw = (await res.json())?.choices?.[0]?.message?.content || "";
           if (raw) return parseTextBrainOutput(raw);
         } else {
           lastErr = `Groq ${model} (${res.status})`;
+          setModelCooldown(model, 2);
         }
       } catch {
-        lastErr = "Groq network error";
+        lastErr = `Groq ${model} (timeout)`;
+        setModelCooldown(model, 2);
       }
     }
   }
