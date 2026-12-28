@@ -1,6 +1,7 @@
 // RAM Cache (Per-User Isolated!)
 const seenRam = new Set();
 const historyRam = new Map();
+const toneRam = new Map();
 const trackModeRam = new Map();
 const sellerAddRam = new Map();
 let recentIdsRam = null;
@@ -12,7 +13,7 @@ const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH"];
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
-      return new Response("JarviisX Sellers-AutoDetect (English + M-NO) Live!", { status: 200 });
+      return new Response("JarviisX (Gemini-4-Hydrogen + Dynamic-Tone + Sellers) Live!", { status: 200 });
     }
 
     if (request.method === "POST") {
@@ -204,7 +205,7 @@ async function handleUpdate(update, env) {
 
     trackModeRam.set(fromId, null);
 
-    // 5. Smart Dual-Brain AI (English Replies)
+    // 5. Gemini 4 Hydrogen Primary Brain (+ Dynamic Tone/Language)
     bgTasks.push(sendTyping(chatId, env));
     const intent = await askSmartBrain(text, fromId, isAdmin, env);
     await executeIntent(intent, chatId, fromId, isAdmin, roles, env, text, bgTasks);
@@ -460,7 +461,7 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
   return { action: "ADD_BULK", items, soldDays: 0, fromSellerAdd: sellerName };
 }
 
-// ===================== SMART BLOCK PARSER (WITH BY <SELLER> AUTO-DETECT!) =====================
+// ===================== SMART BLOCK PARSER =====================
 function parseSmartBlocks(text, isAdmin) {
   const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!rawLines.length) return null;
@@ -472,7 +473,6 @@ function parseSmartBlocks(text, isAdmin) {
   const items = [];
   const used = new Set();
 
-  // Pass 1: 4-Line Blocks (User / Pass / Mail / Mobile [BY MANISH | FREE ADHAR])
   if (lines.length >= 4) {
     for (let i = 0; i <= lines.length - 4; i++) {
       if (used.has(i)) continue;
@@ -497,7 +497,6 @@ function parseSmartBlocks(text, isAdmin) {
         if (/^rev/i.test(inlineTag) || /reverify|reverified/i.test(rawTag)) status = "reverified";
         else if (/^unv/i.test(inlineTag)) status = "unverified";
 
-        // Sirf configured SELLERS_LIST mein se hi seller detect karega (capital/small dono!)
         const matchedSeller = detectSellerName(rawTag);
         const supplier = matchedSeller || "FREE ADHAR";
 
@@ -510,7 +509,6 @@ function parseSmartBlocks(text, isAdmin) {
     }
   }
 
-  // Pass 2: 3-Line Blocks without Mail (User / Pass / Phone + BY SELLER  OR  User / Pass / BY SELLER)
   if (lines.length >= 3) {
     for (let i = 0; i <= lines.length - 3; i++) {
       if (used.has(i) || used.has(i + 1) || used.has(i + 2)) continue;
@@ -543,7 +541,6 @@ function parseSmartBlocks(text, isAdmin) {
     }
   }
 
-  // Pass 3: 2-Line Blocks ("imranmaliik \n Imran@1720 >> Reverified ☑️" or "imranmaliik \n Imran@1720 BY MANISH")
   if (lines.length >= 2) {
     for (let i = 0; i <= lines.length - 2; i++) {
       if (used.has(i) || used.has(i + 1)) continue;
@@ -555,9 +552,7 @@ function parseSmartBlocks(text, isAdmin) {
 
       const uValid = u && !/\s/.test(u) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u);
       if (uValid && pMatch) {
-        const tagText = pMatch[3] || pMatch[2] || "";
         const matchedSeller = detectSellerName(l2);
-        // Sirf tab match karein agar Reverified/Verified/Unverified ho YA valid Seller name ho
         if (/reverify|reverified|verified|unverified/i.test(pMatch[2]) || matchedSeller) {
           used.add(i); used.add(i + 1);
           const stRaw = pMatch[2].toLowerCase();
@@ -592,7 +587,6 @@ function parseSmartBlocks(text, isAdmin) {
     soldDays = days;
   }
 
-  // Agar extra line mein "BY MANISH" ya seller naam likha ho (toh jinka supplier abhi FREE ADHAR hai unhe update kar do)
   const extraSeller = detectSellerName(extraText);
   if (extraSeller) {
     items.forEach((it) => {
@@ -625,7 +619,6 @@ function tryLocalRegex(text, isAdmin) {
   if (/^(\/number|📱\s*number\s*track|number track|number|no track)$/i.test(text)) return { action: "OPEN_TRACK", mode: "number" };
   if (/^(\/gmail|📧\s*gmail\s*track|gmail track|gmail|mail track)$/i.test(text)) return { action: "OPEN_TRACK", mode: "gmail" };
 
-  // Direct Seller Shortcuts ("Hardik", "Hardik stock", "Manish sold", "Anuj all", "Rakesh total")
   const sellerRegex = new RegExp(`^(${SELLERS_LIST.join("|")})(?:\\s+(stock|sold|solds|unverified|all|total|list|ids|accounts?))?$`, "i");
   const sMatch = text.match(sellerRegex);
   if (sMatch) {
@@ -670,7 +663,7 @@ function tryLocalRegex(text, isAdmin) {
   return null;
 }
 
-// ===================== SMART DUAL-BRAIN AI =====================
+// ===================== GEMINI 4 HYDROGEN BRAIN + DYNAMIC TONE =====================
 async function getRecentDbSnapshot(env, isAdmin) {
   try {
     const now = Date.now();
@@ -688,6 +681,18 @@ async function getRecentDbSnapshot(env, isAdmin) {
   }
 }
 
+async function getUserTone(fromId, env) {
+  if (toneRam.has(fromId)) return toneRam.get(fromId);
+  try {
+    const row = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = ?").bind(`tone_${fromId}`).first();
+    const tone = row?.v || "Smart, witty, adaptable — automatically match whatever language & tone the user speaks in (English, Hindi, Hinglish, etc.)";
+    toneRam.set(fromId, tone);
+    return tone;
+  } catch {
+    return "Smart, adaptable — match user's language and tone";
+  }
+}
+
 async function askSmartBrain(userMessage, fromId, isAdmin, env) {
   let hist = historyRam.get(fromId);
   if (!hist) {
@@ -700,12 +705,19 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
     historyRam.set(fromId, hist);
   }
 
-  const dbSnapshot = await getRecentDbSnapshot(env, isAdmin);
+  const [dbSnapshot, userTone] = await Promise.all([
+    getRecentDbSnapshot(env, isAdmin),
+    getUserTone(fromId, env),
+  ]);
+
   const allowedBuckets = isAdmin ? "stock/my_personal/partner_personal/sold/unverified" : "stock/sold/unverified";
 
-  const systemPrompt = `You are Jarviis, an intelligent, crisp AI assistant + ID Manager.
-You understand English, Hindi, and Hinglish inputs, BUT you MUST ALWAYS reply strictly in clean, natural ENGLISH.
-Configured Sellers (ONLY these 4): HARDIK, MANISH, ANUJ, RAKESH (case-insensitive, e.g. "BY MANISH", "by hardik"). If not one of these 4, use FREE ADHAR.
+  const systemPrompt = `You are Jarviis, an ultra-intelligent, charismatic AI companion & ID Manager powered by Gemini 4 Hydrogen.
+You understand ANY language or vibe (English, Hindi, Hinglish, Bhojpuri, funny, savage, respectful, professional).
+ACTIVE PERSONA / TONE SETTING: ${userTone}
+(For general chat/questions, follow the ACTIVE PERSONA and mirror the user's requested language, slang, and mood naturally!)
+
+Configured Sellers (ONLY these 4): HARDIK, MANISH, ANUJ, RAKESH. If not one of these 4, use FREE ADHAR.
 
 LIVE DATABASE SNAPSHOT:
 ${dbSnapshot}
@@ -715,11 +727,11 @@ Reply using ONE exact plain-text format (NO ** bold around keys):
 1. Open Sellers Menu:
 ACTION: SELLERS_MENU
 
-2. Check a Seller's total accounts & summary ("Hardik ke kitne account hain", "Manish total"):
+2. Check a Seller's total accounts & summary:
 ACTION: SELLER_VIEW
 SELLER: <HARDIK/MANISH/ANUJ/RAKESH>
 
-3. Show a Seller's Stock / Sold / All IDs ("Hardik ka stock do", "Rakesh ki IDs bhejo"):
+3. Show a Seller's Stock / Sold / All IDs:
 ACTION: SELLER_LIST
 SELLER: <HARDIK/MANISH/ANUJ/RAKESH>
 BUCKET: <stock/all/sold/unverified>
@@ -753,18 +765,54 @@ BUCKET: <${allowedBuckets}>
 ACTION: DELETE_ID
 IDS: <comma-separated IDs>
 
-10. General chat / greetings / questions:
-REPLY: <Write ONLY a short, helpful English reply directly without "CHAT:" prefix>`;
+10. User wants you to switch/save a new speaking language, tone, or personality ("Hindi me baat kar", "Bhojpuri me bol", "savage bhai ban ja", "English only", "normal ho ja"):
+ACTION: SET_TONE
+TONE: <clear 1-line description of the new language & tone>
+REPLY: <Reply right now in that exact new language/tone confirming!>
+
+11. General chat / greetings / advice / questions / creative talk:
+REPLY: <Write ONLY your smart, natural reply in the user's requested language & tone without "CHAT:" prefix>`;
 
   let lastErr = "";
 
+  // -------- ENGINE 1: GOOGLE GEMINI 4 HYDROGEN (PRIMARY!) --------
+  if (env.GEMINI_API_KEY) {
+    const geminiModels = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
+    const histText = hist.map((h) => `${h.role}: ${h.content}`).join("\n");
+    const fullPrompt = `${systemPrompt}\n\nRecent Chat:\n${histText}\n\nUser: "${userMessage}"`;
+
+    for (const model of geminiModels) {
+      try {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: fullPrompt }] }],
+            generationConfig: {
+              thinkingConfig: { thinkingLevel: "LOW" },
+            },
+          }),
+        });
+        if (res.ok) {
+          const raw = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+          if (raw) return parseTextBrainOutput(raw);
+        } else {
+          lastErr = `Gemini ${model} (${res.status})`;
+        }
+      } catch {
+        lastErr = "Gemini network error";
+      }
+    }
+  }
+
+  // -------- ENGINE 2: GROQ FAILOVER --------
   if (env.GROQ_API_KEY) {
     const groqModels = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
     const messages = [{ role: "system", content: systemPrompt }, ...hist, { role: "user", content: userMessage }];
 
     for (const model of groqModels) {
       try {
-        const body = { model, messages, temperature: 0.25, max_completion_tokens: 700 };
+        const body = { model, messages, temperature: 0.4, max_completion_tokens: 900 };
         if (model.includes("gpt-oss")) body.reasoning_effort = "low";
         else if (model.includes("qwen")) body.reasoning_effort = "none";
 
@@ -776,28 +824,12 @@ REPLY: <Write ONLY a short, helpful English reply directly without "CHAT:" prefi
         if (res.ok) {
           const raw = (await res.json())?.choices?.[0]?.message?.content || "";
           if (raw) return parseTextBrainOutput(raw);
-        } else lastErr = `Groq ${model} (${res.status})`;
-      } catch { lastErr = "Groq network error"; }
-    }
-  }
-
-  if (env.GEMINI_API_KEY) {
-    const geminiModels = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
-    const histText = hist.map((h) => `${h.role}: ${h.content}`).join("\n");
-    const fullPrompt = `${systemPrompt}\n\nHistory:\n${histText}\n\nUser: "${userMessage}"`;
-
-    for (const model of geminiModels) {
-      try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: fullPrompt }] }] }),
-        });
-        if (res.ok) {
-          const raw = (await res.json())?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-          if (raw) return parseTextBrainOutput(raw);
-        } else lastErr = `Gemini ${model} (${res.status})`;
-      } catch { lastErr = "Gemini network error"; }
+        } else {
+          lastErr = `Groq ${model} (${res.status})`;
+        }
+      } catch {
+        lastErr = "Groq network error";
+      }
     }
   }
 
@@ -806,6 +838,12 @@ REPLY: <Write ONLY a short, helpful English reply directly without "CHAT:" prefi
 
 function parseTextBrainOutput(rawText) {
   const clean = rawText.replace(/\*\*/g, "").trim();
+
+  if (/ACTION:\s*SET_TONE/i.test(clean)) {
+    const tone = clean.match(/TONE:\s*([^\n]+)/i)?.[1]?.trim();
+    const reply = clean.match(/REPLY:\s*([\s\S]+)/i)?.[1]?.trim() || "Style updated!";
+    if (tone) return { action: "SET_TONE", tone, reply };
+  }
 
   if (/ACTION:\s*SELLERS_MENU/i.test(clean)) return { action: "SELLERS_MENU" };
 
@@ -886,6 +924,14 @@ function parseTextBrainOutput(rawText) {
 // ===================== ACTION EXECUTOR =====================
 async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userText, bgTasks = []) {
   const now = Date.now();
+
+  if (intent.action === "SET_TONE") {
+    toneRam.set(fromId, intent.tone);
+    bgTasks.push(env.DB.prepare("INSERT OR REPLACE INTO bot_meta (k, v) VALUES (?, ?)").bind(`tone_${fromId}`, intent.tone).run());
+    await sendTelegram(chatId, escapeHtml(intent.reply), env);
+    if (userText) queueHistorySave(fromId, userText, intent.reply, env, bgTasks);
+    return;
+  }
 
   if (intent.action === "CHAT") {
     const reply = intent.reply || "How can I help you?";
@@ -1225,7 +1271,7 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   return sendTelegram(chatId, text, env, [navRow]);
 }
 
-// ===================== BUCKET / SOLD ACTIONS (IN-PLACE EDIT + ALERTS) =====================
+// ===================== BUCKET / SOLD ACTIONS =====================
 async function applySellDays(ids, days, chatId, msgId, fromId, isAdmin, roles, env, bgTasks) {
   recentIdsRam = null;
   const now = Date.now();
