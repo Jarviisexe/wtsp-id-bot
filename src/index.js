@@ -76,9 +76,23 @@ function normalizeSeller(str) {
 }
 
 function displaySellerName(seller) {
-  return String(seller || "UNKNOWN")
+  return titleCaseLabel(seller || "UNKNOWN");
+}
+
+function titleCaseLabel(label) {
+  return String(label || "")
     .toLowerCase()
-    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+    .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+}
+
+function titleCaseButtons(buttons) {
+  return buttons.map((row) =>
+    row.map((button) =>
+      typeof button.text === "string"
+        ? { ...button, text: titleCaseLabel(button.text) }
+        : button
+    )
+  );
 }
 
 function parseSellerAndSubUser(rawTag) {
@@ -2215,7 +2229,7 @@ function parseIdRange(idArg) {
 }
 
 function sendBottomKeyboard(chatId, isAdmin, env) {
-  const keyboard = isAdmin
+  const keyboard = (isAdmin
     ? [
         ["👤 MY PERSONAL", "👥 PARTNER PERSONAL", "⏳ NOT ACTIVE"],
         ["🟢 STOCK", "🤝 SOLDS", "❌ UNVERIFIED"],
@@ -2226,7 +2240,7 @@ function sendBottomKeyboard(chatId, isAdmin, env) {
         ["👤 PERSONAL", "⏳ NOT ACTIVE", "🟢 STOCK"],
         ["🤝 SOLDS", "❌ UNVERIFIED", "🏷️ SELLERS"],
         ["📱 NUMBER TRACK", "📧 GMAIL TRACK", "🧹 CLEAR CHAT"],
-      ];
+      ]).map((row) => row.map(titleCaseLabel));
 
   return fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/sendMessage`, {
     method: "POST",
@@ -2257,7 +2271,7 @@ function registerCommands(env) {
         { command: "gmail", description: "📧 Gmail Track" },
         { command: "undo", description: "↩️ Undo Last Action" },
         { command: "clear", description: "🧹 Clear All Chat" },
-      ],
+      ].map((item) => ({ ...item, description: titleCaseLabel(item.description) })),
     }),
   });
 }
@@ -2321,21 +2335,21 @@ function answerCallback(cbId, text, env, showAlert = false) {
 
 async function editTelegramMarkup(chatId, msgId, inlineButtons, env) {
   await fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/editMessageReplyMarkup`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: inlineButtons } }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: titleCaseButtons(inlineButtons) } }),
   });
 }
 
 async function editTelegramText(chatId, msgId, htmlText, inlineButtons, env) {
   const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/editMessageText`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, message_id: msgId, text: htmlText, parse_mode: "HTML", reply_markup: { inline_keyboard: inlineButtons } }),
+    body: JSON.stringify({ chat_id: chatId, message_id: msgId, text: htmlText, parse_mode: "HTML", reply_markup: { inline_keyboard: titleCaseButtons(inlineButtons) } }),
   });
   if (!res.ok) await sendTelegram(chatId, htmlText, env, inlineButtons);
 }
 
 async function sendTelegram(chatId, htmlText, env, inlineButtons = null, effectId = null) {
   const payload = { chat_id: chatId, text: htmlText, parse_mode: "HTML" };
-  if (inlineButtons) payload.reply_markup = { inline_keyboard: inlineButtons };
+  if (inlineButtons) payload.reply_markup = { inline_keyboard: titleCaseButtons(inlineButtons) };
   if (effectId) payload.message_effect_id = effectId;
 
   let res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/sendMessage`, {
