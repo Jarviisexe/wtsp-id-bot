@@ -75,6 +75,12 @@ function normalizeSeller(str) {
   return detectNamedSeller(str) || "UNKNOWN";
 }
 
+function displaySellerName(seller) {
+  return String(seller || "UNKNOWN")
+    .toLowerCase()
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
 function parseSellerAndSubUser(rawTag) {
   if (!rawTag) return { supplier: "UNKNOWN", sub_user: null };
   const cleaned = rawTag.replace(/[\[\]]/g, " ").trim();
@@ -254,7 +260,7 @@ function formatAlignedLines(r, plainPass) {
     `${L_PASS}<code>${escapeHtml(plainPass)}</code>`,
     `${L_MAIL}${mailVal}`,
     `${L_MNO}${phoneVal}${subTxt}`,
-    `${L_SELLER}<code>${escapeHtml(normalizeSeller(r.supplier))}</code>`,
+    `${L_SELLER}<code>${escapeHtml(displaySellerName(normalizeSeller(r.supplier)))}</code>`,
   ];
 }
 
@@ -514,7 +520,7 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
         ]
       );
     }
-    return sendTelegram(chatId, `📭 Username <code>${escapeHtml(candUser)}</code> not found in your <b>${sellerName}</b> quota.`, env, [[{ text: "🏠 MENU", callback_data: "qmenu:main" }]]);
+    return sendTelegram(chatId, `📭 Username <code>${escapeHtml(candUser)}</code> not found in your <b>${displaySellerName(sellerName)}</b> quota.`, env, [[{ text: "🏠 MENU", callback_data: "qmenu:main" }]]);
   }
 
   const q = text.replace(/^(?:no|num|number|phone|mail|email|search|find)\s+/i, "").trim();
@@ -543,7 +549,7 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
 
   await sendChunkedCards(
     chatId,
-    `🔍 <b>${sellerName} SEARCH (${rows.length})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
+    `🔍 <b>${displaySellerName(sellerName)} SEARCH (${rows.length})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
     rows.map((r, i) => formatSellerQuotaCard(r, passes[i])),
     [[{ text: "🧹 CLEAR CHAT", callback_data: "qclear:all" }, { text: "🏠 MENU", callback_data: "qmenu:main" }]],
     env
@@ -592,7 +598,7 @@ async function applySellerStatusUpdate(sellerName, targetBucket, id, chatId, msg
     const adminCard = formatIdCard(updated, plainPass, now, true);
     await sendTelegram(
       roles.adminId,
-      `🟢 <b>SELLER STOCK UPDATE!</b>\n<b>${sellerName}</b> verified &amp; moved ID #${updated.id} to <b>STOCK</b>:\n\n${adminCard}`,
+      `🟢 <b>SELLER STOCK UPDATE!</b>\n<b>${displaySellerName(sellerName)}</b> verified &amp; moved ID #${updated.id} to <b>STOCK</b>:\n\n${adminCard}`,
       env,
       buildIdCardButtons(String(updated.id), true, false),
       FX_CONFETTI
@@ -621,7 +627,7 @@ async function sendSellerQuotaMenu(sellerName, chatId, env, prefix = "", effectI
   ]);
 
   return sendTelegram(chatId, `${prefix}` + [
-    `⚡ <b>${sellerName} QUOTA PANEL</b>`,
+    `⚡ <b>${displaySellerName(sellerName)} QUOTA PANEL</b>`,
     `━━━━━━━━━━━━━━━━━━`,
     ...statsLines,
     `━━━━━━━━━━━━━━━━━━`,
@@ -635,16 +641,17 @@ async function sendSellerQuotaMenu(sellerName, chatId, env, prefix = "", effectI
 
 async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
   const limit = 10;
-  let filterSql = "", title = `📋 ${sellerName} — ALL LIST`;
+  const sellerLabel = displaySellerName(sellerName);
+  let filterSql = "", title = `📋 ${sellerLabel} — ALL LIST`;
   if (mode === "not_active") {
     filterSql = " AND (category = 'not_active' OR status = 'not_active') AND status != 'unverified' AND category NOT IN ('sold', 'unverified') AND shared_with IS NULL";
-    title = `⏳ ${sellerName} — NOT ACTIVE`;
+    title = `⏳ ${sellerLabel} — NOT ACTIVE`;
   } else if (mode === "stock") {
     filterSql = " AND status NOT IN ('unverified', 'not_active') AND category NOT IN ('unverified', 'not_active')";
-    title = `🟢 ${sellerName} — STOCK`;
+    title = `🟢 ${sellerLabel} — STOCK`;
   } else if (mode === "unverified") {
     filterSql = " AND (status = 'unverified' OR category = 'unverified')";
-    title = `❌ ${sellerName} — UNVERIFIED`;
+    title = `❌ ${sellerLabel} — UNVERIFIED`;
   }
 
   const [countRes, rowsRes] = await env.DB.batch([
@@ -683,7 +690,7 @@ async function stagePendingBatch(batch, fromId, chatId, userMsgId, isAdmin, env)
 
   const counts = {};
   for (const it of items) counts[normalizeSeller(it.supplier)] = (counts[normalizeSeller(it.supplier)] || 0) + 1;
-  const breakdown = Object.entries(counts).map(([k, v]) => `• ${k === "UNKNOWN" ? "❓" : "🏷️"} <b>${k}:</b> ${v} ID(s)`).join("\n");
+  const breakdown = Object.entries(counts).map(([k, v]) => `• ${k === "UNKNOWN" ? "❓" : "🏷️"} <b>${displaySellerName(k)}:</b> ${v} ID(s)`).join("\n");
 
   const subPreview = items.filter((it) => it.sub_user).slice(0, 3)
     .map((it) => `<code>${escapeHtml(it.username)}</code> → USER: <b>${escapeHtml(it.sub_user)}</b>`)
@@ -753,7 +760,7 @@ async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, is
     lines.push(`<i>Raw message above erased automatically.</i>`);
     lines.push(`━━━━━━━━━━━━━━━━━━`);
     for (const [sName, cnt] of Object.entries(sellerCount)) {
-      lines.push(`• ${sName === "UNKNOWN" ? "❓" : "🏷️"} <b>${sName}:</b> ${cnt} ID(s)`);
+      lines.push(`• ${sName === "UNKNOWN" ? "❓" : "🏷️"} <b>${displaySellerName(sName)}:</b> ${cnt} ID(s)`);
     }
   } else {
     lines.push(`⚠️ <b>No new IDs saved.</b>`);
@@ -771,8 +778,8 @@ async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, is
   const sellerNames = Object.keys(sellerCount);
   const jumpBtns = [];
   for (let i = 0; i < sellerNames.length; i += 2) {
-    const row = [{ text: `${sellerNames[i] === "UNKNOWN" ? "❓" : "🏷️"} ${sellerNames[i]} (${sellerCount[sellerNames[i]]})`, callback_data: `sview:${sellerNames[i]}` }];
-    if (sellerNames[i + 1]) row.push({ text: `${sellerNames[i + 1] === "UNKNOWN" ? "❓" : "🏷️"} ${sellerNames[i + 1]} (${sellerCount[sellerNames[i + 1]]})`, callback_data: `sview:${sellerNames[i + 1]}` });
+    const row = [{ text: `${sellerNames[i] === "UNKNOWN" ? "❓" : "🏷️"} ${displaySellerName(sellerNames[i])} (${sellerCount[sellerNames[i]]})`, callback_data: `sview:${sellerNames[i]}` }];
+    if (sellerNames[i + 1]) row.push({ text: `${sellerNames[i + 1] === "UNKNOWN" ? "❓" : "🏷️"} ${displaySellerName(sellerNames[i + 1])} (${sellerCount[sellerNames[i + 1]]})`, callback_data: `sview:${sellerNames[i + 1]}` });
     jumpBtns.push(row);
   }
   jumpBtns.push(footerRow(saved.length > 0));
@@ -885,9 +892,9 @@ async function handleCallback(cb, env, roles) {
       const idArg = parts[1];
       await answerCallback(cb.id, "Select Seller", env);
       await editTelegramMarkup(chatId, msgId, [
-        [{ text: "HARDIK", callback_data: `sset:HARDIK:${idArg}` }, { text: "AYUSH", callback_data: `sset:AYUSH:${idArg}` }],
-        [{ text: "MANISH", callback_data: `sset:MANISH:${idArg}` }, { text: "ANUJ", callback_data: `sset:ANUJ:${idArg}` }],
-        [{ text: "RAKESH", callback_data: `sset:RAKESH:${idArg}` }, { text: "❓ UNKNOWN", callback_data: `sset:UNKNOWN:${idArg}` }],
+        [{ text: "Hardik", callback_data: `sset:HARDIK:${idArg}` }, { text: "Ayush", callback_data: `sset:AYUSH:${idArg}` }],
+        [{ text: "Manish", callback_data: `sset:MANISH:${idArg}` }, { text: "Anuj", callback_data: `sset:ANUJ:${idArg}` }],
+        [{ text: "Rakesh", callback_data: `sset:RAKESH:${idArg}` }, { text: "❓ Unknown", callback_data: `sset:UNKNOWN:${idArg}` }],
         [{ text: "📂 Sellers Menu", callback_data: "sellers:menu" }],
         [{ text: "⬅️ Back", callback_data: `backcard:${idArg}` }],
       ], env);
@@ -896,7 +903,7 @@ async function handleCallback(cb, env, roles) {
 
     case "sset": {
       const seller = normalizeSeller(parts[1]);
-      await answerCallback(cb.id, `Moved to ${seller}`, env);
+      await answerCallback(cb.id, `Moved to ${displaySellerName(seller)}`, env);
       await applySellerChange(parseIdRange(parts[2]), seller, chatId, msgId, fromId, isAdmin, env);
       break;
     }
@@ -942,7 +949,7 @@ async function handleCallback(cb, env, roles) {
     }
 
     case "sview": {
-      await answerCallback(cb.id, parts[1], env);
+      await answerCallback(cb.id, displaySellerName(parts[1]), env);
       sellerAddRam.set(fromId, null);
       await sendSellerHub(parts[1], chatId, isAdmin, env);
       break;
@@ -956,17 +963,17 @@ async function handleCallback(cb, env, roles) {
 
     case "sadd": {
       const seller = normalizeSeller(parts[1]);
-      await answerCallback(cb.id, `Add to ${seller}`, env);
+      await answerCallback(cb.id, `Add to ${displaySellerName(seller)}`, env);
       sellerAddRam.set(fromId, seller);
       trackModeRam.set(fromId, null);
       await sendTelegram(chatId, [
-        `➕ <b>ADD IDs TO ${escapeHtml(seller)}</b>`,
+        `➕ <b>ADD IDs TO ${escapeHtml(displaySellerName(seller))}</b>`,
         `━━━━━━━━━━━━━━━━━━`,
-        `Paste up to <b>20+ IDs</b> now (saved in <b>⏳ NOT ACTIVE</b> under <b>${escapeHtml(seller)}</b> &amp; raw message deleted):`,
+        `Paste up to <b>20+ IDs</b> now (saved in <b>⏳ NOT ACTIVE</b> under <b>${escapeHtml(displaySellerName(seller))}</b> &amp; raw message deleted):`,
         ``,
-        `• 4-line blocks (e.g. <code>8175887878 BY ${seller}/SEETARAM</code>)`,
+        `• 4-line blocks (e.g. <code>8175887878 BY ${displaySellerName(seller)}/SEETARAM</code>)`,
         `• Single lines: <code>user1 pass1</code> or <code>user1 pass1 mail@gmail.com 9876543210</code>`,
-      ].join("\n"), env, [[{ text: `⬅️ Back to ${seller}`, callback_data: `sview:${seller}` }, { text: "🏠 MENU", callback_data: "menu:main" }]]);
+      ].join("\n"), env, [[{ text: `⬅️ Back to ${displaySellerName(seller)}`, callback_data: `sview:${seller}` }, { text: "🏠 MENU", callback_data: "menu:main" }]]);
       break;
     }
 
@@ -1174,7 +1181,7 @@ async function executeFullBackupAndReset(chatId, msgId, env) {
       accounts.forEach((r, i) => {
         lines.push([
           r.id, r.username, passes[i], r.email || "", r.phone || "", r.sub_user || "",
-          resolveBucket(r).toUpperCase(), normalizeSeller(r.supplier), r.status || "not_active",
+          resolveBucket(r).toUpperCase(), displaySellerName(normalizeSeller(r.supplier)), r.status || "not_active",
           r.guarantee_days || 0, formatIST(r.created_at), r.guarantee_end_at ? formatIST(r.guarantee_end_at) : "", r.added_by || "",
         ].map(csvEsc).join(","));
       });
@@ -1508,7 +1515,7 @@ async function getRecentDbSnapshot(env, isAdmin) {
       `SELECT id, username, email, phone, supplier, sub_user, status, category, shared_with, guarantee_days, created_at FROM accounts ${privacyWhere} ORDER BY id DESC LIMIT 15`
     ).all();
     if (!results?.length) return "Database is empty.";
-    return results.map((r) => `#${r.id} | user:${r.username} | no:${r.phone || "-"}${r.sub_user ? `(USER:${r.sub_user})` : ""} | seller:${normalizeSeller(r.supplier)} | bucket:${resolveBucket(r)} | g:${r.guarantee_days}d | ${timeAgo(r.created_at, now)}`).join("\n");
+    return results.map((r) => `#${r.id} | user:${r.username} | no:${r.phone || "-"}${r.sub_user ? `(USER:${r.sub_user})` : ""} | seller:${displaySellerName(normalizeSeller(r.supplier))} | bucket:${resolveBucket(r)} | g:${r.guarantee_days}d | ${timeAgo(r.created_at, now)}`).join("\n");
   } catch {
     return "Unavailable";
   }
@@ -1706,8 +1713,8 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
 
       await saveUndoState(fromId, { type: "delete_ids", ids: saved.map((s) => s.id), desc: `Removed ${saved.length} newly added ID(s).` }, env);
 
-      const sellerSummary = Object.entries(sellerCount).map(([k, v]) => `${k} (${v})`).join(" | ");
-      const header = `✅ <b>Added ${saved.length} ID(s) to ${escapeHtml(intent.fromSellerAdd || saved[0].supplier)} (⏳ NOT ACTIVE)</b>\n<i>Raw message erased automatically.</i>\n━━━━━━━━━━━━━━━━━━\n\n`;
+      const sellerSummary = Object.entries(sellerCount).map(([k, v]) => `${displaySellerName(k)} (${v})`).join(" | ");
+      const header = `✅ <b>Added ${saved.length} ID(s) to ${escapeHtml(displaySellerName(intent.fromSellerAdd || saved[0].supplier))} (⏳ NOT ACTIVE)</b>\n<i>Raw message erased automatically.</i>\n━━━━━━━━━━━━━━━━━━\n\n`;
       const firstId = saved[0].id, lastId = saved[saved.length - 1].id;
       const idArg = firstId === lastId ? String(firstId) : `${firstId}-${lastId}`;
       const buttons = [
@@ -1804,15 +1811,15 @@ async function buildSellersMenu(env, isAdmin) {
     msg: [
       `🏷️ <b>SELLERS</b>`,
       `━━━━━━━━━━━━━━━━━━`,
-      ...SELLERS_LIST.map((s) => `${s === "UNKNOWN" ? "❓" : "👤"} <b>${s}</b> ▸ <b>${counts[s].total}</b> (⏳ ${counts[s].na} | 🟢 ${counts[s].stock} | 🤝 ${counts[s].sold} | ❌ ${counts[s].unv})`),
+      ...SELLERS_LIST.map((s) => `${s === "UNKNOWN" ? "❓" : "👤"} <b>${displaySellerName(s)}</b> ▸ <b>${counts[s].total}</b> (⏳ ${counts[s].na} | 🟢 ${counts[s].stock} | 🤝 ${counts[s].sold} | ❌ ${counts[s].unv})`),
       `━━━━━━━━━━━━━━━━━━`,
       `<i>Select a seller:</i>`,
     ].join("\n"),
     buttons: [
-      [{ text: `HARDIK (${counts.HARDIK.total})`, callback_data: "sview:HARDIK" }, { text: `AYUSH (${counts.AYUSH.total})`, callback_data: "sview:AYUSH" }],
-      [{ text: `MANISH (${counts.MANISH.total})`, callback_data: "sview:MANISH" }, { text: `ANUJ (${counts.ANUJ.total})`, callback_data: "sview:ANUJ" }],
-      [{ text: `RAKESH (${counts.RAKESH.total})`, callback_data: "sview:RAKESH" }],
-      [{ text: `❓ UNKNOWN (${counts.UNKNOWN.total})`, callback_data: "sview:UNKNOWN" }],
+      [{ text: `Hardik (${counts.HARDIK.total})`, callback_data: "sview:HARDIK" }, { text: `Ayush (${counts.AYUSH.total})`, callback_data: "sview:AYUSH" }],
+      [{ text: `Manish (${counts.MANISH.total})`, callback_data: "sview:MANISH" }, { text: `Anuj (${counts.ANUJ.total})`, callback_data: "sview:ANUJ" }],
+      [{ text: `Rakesh (${counts.RAKESH.total})`, callback_data: "sview:RAKESH" }],
+      [{ text: `❓ Unknown (${counts.UNKNOWN.total})`, callback_data: "sview:UNKNOWN" }],
       footerRow(false),
     ],
   };
@@ -1839,7 +1846,7 @@ async function sendSellerHub(sellerName, chatId, isAdmin, env) {
   if (pers > 0) statEntries.push(["PERSONAL", pers]);
 
   return sendTelegram(chatId, [
-    `${seller === "UNKNOWN" ? "❓" : "🏷️"} <b>SELLER: ${escapeHtml(seller)}</b>`,
+    `${seller === "UNKNOWN" ? "❓" : "🏷️"} <b>SELLER: ${escapeHtml(displaySellerName(seller))}</b>`,
     `━━━━━━━━━━━━━━━━━━`,
     ...formatMenuStatsLines(statEntries),
     `━━━━━━━━━━━━━━━━━━`,
@@ -1856,11 +1863,12 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   const now = Date.now(), limit = 10;
   const privacySql = isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')";
 
-  let filterSql = "", title = `🏷️ ${seller} — ALL`;
-  if (bucket === "not_active") { filterSql = " AND (category = 'not_active' OR status = 'not_active') AND status != 'unverified' AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified') AND shared_with IS NULL"; title = `🏷️ ${seller} — ⏳ NOT ACTIVE`; }
-  else if (bucket === "stock") { filterSql = " AND status NOT IN ('unverified', 'not_active') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'not_active') AND shared_with IS NULL"; title = `🏷️ ${seller} — 🟢 STOCK`; }
-  else if (bucket === "sold") { filterSql = " AND (category = 'sold' OR shared_with IS NOT NULL) AND status != 'unverified' AND category != 'unverified'"; title = `🏷️ ${seller} — 🤝 SOLDS`; }
-  else if (bucket === "unverified") { filterSql = " AND (status = 'unverified' OR category = 'unverified')"; title = `🏷️ ${seller} — ❌ UNVERIFIED`; }
+  const sellerLabel = displaySellerName(seller);
+  let filterSql = "", title = `🏷️ ${sellerLabel} — ALL`;
+  if (bucket === "not_active") { filterSql = " AND (category = 'not_active' OR status = 'not_active') AND status != 'unverified' AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified') AND shared_with IS NULL"; title = `🏷️ ${sellerLabel} — ⏳ NOT ACTIVE`; }
+  else if (bucket === "stock") { filterSql = " AND status NOT IN ('unverified', 'not_active') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'not_active') AND shared_with IS NULL"; title = `🏷️ ${sellerLabel} — 🟢 STOCK`; }
+  else if (bucket === "sold") { filterSql = " AND (category = 'sold' OR shared_with IS NOT NULL) AND status != 'unverified' AND category != 'unverified'"; title = `🏷️ ${sellerLabel} — 🤝 SOLDS`; }
+  else if (bucket === "unverified") { filterSql = " AND (status = 'unverified' OR category = 'unverified')"; title = `🏷️ ${sellerLabel} — ❌ UNVERIFIED`; }
 
   const [countRes, rowsRes] = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) as c FROM accounts WHERE UPPER(supplier) = ?${privacySql}${filterSql}`).bind(seller),
@@ -1871,8 +1879,8 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   const results = rowsRes?.results || [];
   if (!results.length) {
     return sendTelegram(chatId, `<b>${escapeHtml(title)}</b>\n━━━━━━━━━━━━━━━━━━\n📭 No IDs found.`, env, [
-      [{ text: `➕ ADD ID TO ${seller}`, callback_data: `sadd:${seller}` }],
-      [{ text: `⬅️ ${seller}`, callback_data: `sview:${seller}` }, { text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }],
+      [{ text: `➕ ADD ID TO ${sellerLabel}`, callback_data: `sadd:${seller}` }],
+      [{ text: `⬅️ ${sellerLabel}`, callback_data: `sview:${seller}` }, { text: "🧹 CLEAR CHAT", callback_data: "chat:clear" }],
     ]);
   }
 
@@ -1880,14 +1888,14 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   if (results.length === 1 && offset === 0) {
     return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, [
       ...buildIdCardButtons(String(results[0].id), isAdmin, false),
-      [{ text: `⬅️ ${seller}`, callback_data: `sview:${seller}` }],
+      [{ text: `⬅️ ${sellerLabel}`, callback_data: `sview:${seller}` }],
     ]);
   }
 
   const navRow = [];
   if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `slist:${seller}:${bucket}:${Math.max(0, offset - limit)}` });
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `slist:${seller}:${bucket}:${offset + limit}` });
-  navRow.push({ text: `⬅️ ${seller}`, callback_data: `sview:${seller}` });
+  navRow.push({ text: `⬅️ ${sellerLabel}`, callback_data: `sview:${seller}` });
 
   return sendChunkedCards(
     chatId,
@@ -2136,7 +2144,7 @@ async function buildMainMenu(env, isAdmin) {
 
   if (expiring.length > 0) {
     msg += `\n\n⏰ <b>Expiring Today:</b>`;
-    for (const r of expiring.slice(0, 4)) msg += `\n⚠️ #${r.id} (${escapeHtml(normalizeSeller(r.supplier))}) — <b>${timeLeft(r.guarantee_end_at, now)}</b>`;
+    for (const r of expiring.slice(0, 4)) msg += `\n⚠️ #${r.id} (${escapeHtml(displaySellerName(normalizeSeller(r.supplier)))}) — <b>${timeLeft(r.guarantee_end_at, now)}</b>`;
   }
 
   const buttons = isAdmin
