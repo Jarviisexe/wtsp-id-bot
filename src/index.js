@@ -9,8 +9,8 @@ let migrated = false;
 let commandsSet = false;
 let resetInProgress = false;
 
-const NAMED_SELLERS = ["HARDIK", "MANISH", "ANUJ", "RAKESH"];
-const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH", "UNKNOWN"];
+const NAMED_SELLERS = ["HARDIK", "MANISH", "ANUJ", "RAKESH", "AYUSH"];
+const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH", "AYUSH", "UNKNOWN"];
 
 const FX_FIRE = "5104841245755180586";
 const FX_CONFETTI = "5046509860389126442";
@@ -239,6 +239,24 @@ function parseSellerAndSubUser(rawTag) {
   return { supplier: normalizeSeller(cleaned), sub_user: null };
 }
 
+function parseMultiIdsInput(str) {
+  const out = [];
+  for (const part of String(str || "").split(/[\s,]+/)) {
+    const p = part.trim();
+    if (!p) continue;
+    if (p.includes("-")) {
+      const [a, b] = p.split("-").map(Number);
+      if (a && b && b >= a) {
+        for (let i = a; i <= b && out.length < 50; i++) out.push(i);
+      }
+    } else {
+      const n = Number(p);
+      if (n && out.length < 50) out.push(n);
+    }
+  }
+  return [...new Set(out)];
+}
+
 // ===================== ROLE HELPER =====================
 function getRoles(env) {
   const list = String(env.ALLOWED_USER_ID || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -248,6 +266,7 @@ function getRoles(env) {
   if (env.MANISH_TG_ID) { const id = String(env.MANISH_TG_ID).trim(); sellerMap[id] = "MANISH"; sellerTgMap["MANISH"] = id; }
   if (env.ANUJ_TG_ID) { const id = String(env.ANUJ_TG_ID).trim(); sellerMap[id] = "ANUJ"; sellerTgMap["ANUJ"] = id; }
   if (env.RAKESH_TG_ID) { const id = String(env.RAKESH_TG_ID).trim(); sellerMap[id] = "RAKESH"; sellerTgMap["RAKESH"] = id; }
+  if (env.AYUSH_TG_ID) { const id = String(env.AYUSH_TG_ID).trim(); sellerMap[id] = "AYUSH"; sellerTgMap["AYUSH"] = id; }
   return { allowed: list, adminId: list[0] || null, partnerId: list[1] || null, sellerMap, sellerTgMap };
 }
 
@@ -280,7 +299,7 @@ async function ensureSchema(env) {
   ]);
 
   await env.DB.prepare(
-    "UPDATE accounts SET supplier = 'UNKNOWN' WHERE supplier IS NULL OR TRIM(supplier) = '' OR UPPER(supplier) NOT IN ('HARDIK', 'MANISH', 'ANUJ', 'RAKESH', 'UNKNOWN')"
+    "UPDATE accounts SET supplier = 'UNKNOWN' WHERE supplier IS NULL OR TRIM(supplier) = ''"
   ).run().catch(() => {});
 
   const migFlag = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = 'mig_not_active_v1'").first().catch(() => null);
@@ -1162,8 +1181,8 @@ async function handleCallback(cb, env, roles) {
       await editTelegramMarkup(chatId, msgId, [
         [{ text: "Hardik", callback_data: `sset:HARDIK:${idArg}` }, { text: "Manish", callback_data: `sset:MANISH:${idArg}` }],
         [{ text: "Anuj", callback_data: `sset:ANUJ:${idArg}` }, { text: "Rakesh", callback_data: `sset:RAKESH:${idArg}` }],
-        [{ text: "❓ Unknown", callback_data: `sset:UNKNOWN:${idArg}` }, { text: "📂 Sellers Menu", callback_data: "sellers:menu" }],
-        [{ text: "⬅️ Back", callback_data: `backcard:${idArg}` }],
+        [{ text: "Ayush", callback_data: `sset:AYUSH:${idArg}` }, { text: "❓ Unknown", callback_data: `sset:UNKNOWN:${idArg}` }],
+        [{ text: "📂 Sellers Menu", callback_data: "sellers:menu" }, { text: "⬅️ Back", callback_data: `backcard:${idArg}` }],
       ], env);
       break;
     }
@@ -1508,7 +1527,7 @@ async function transcribeVoice(fileId, env) {
     const form = new FormData();
     form.append("file", new Blob([audioBuf], { type: "audio/ogg" }), "voice.ogg");
     form.append("model", "whisper-large-v3-turbo");
-    form.append("prompt", "English, Hinglish, username, password, mail, mobile number, personal, not active, stock, sold, unverified, pass changed, seller, Hardik, Manish, Anuj, Rakesh, unknown, undo, clear");
+    form.append("prompt", "English, Hinglish, username, password, mail, mobile number, personal, not active, stock, sold, unverified, pass changed, seller, Hardik, Manish, Anuj, Rakesh, Ayush, unknown, undo, clear");
     const gRes = await fetchWithTimeout("https://api.groq.com/openai/v1/audio/transcriptions", {
       method: "POST", headers: { Authorization: `Bearer ${env.GROQ_API_KEY}` }, body: form,
     }, 8000);
@@ -1686,7 +1705,7 @@ function parseSmartBlocks(text, isAdmin) {
       for (const tok of tokens) {
         if (!email && isEmailLine(tok)) email = tok;
         else if (!phone && /^(?:\+?91)?(\d{7,12})$/.test(tok)) phone = tok.replace(/^\+?91(?=\d{10}$)/, "");
-        else if (!/^(?:by|free|adhar|aadhar|unknown|hardik|manish|anuj|rakesh|reverified|verified|unverified|>>)$/i.test(tok)) creds.push(tok);
+        else if (!/^(?:by|free|adhar|aadhar|unknown|hardik|manish|anuj|rakesh|ayush|reverified|verified|unverified|>>)$/i.test(tok)) creds.push(tok);
       }
 
       if (creds.length >= 2) {
@@ -1739,6 +1758,13 @@ function tryLocalRegex(text, isAdmin) {
   if (/^(\/passchanged|🔐\s*pass\s*changed?|pass\s*changed?)$/i.test(text)) return { action: "LIST_IDS", bucket: "pass_changed" };
   if (/^(\/number|📱\s*number\s*track|number track|number|no track)$/i.test(text)) return { action: "OPEN_TRACK", mode: "number" };
   if (/^(\/gmail|📧\s*gmail\s*track|gmail track|gmail|mail track)$/i.test(text)) return { action: "OPEN_TRACK", mode: "gmail" };
+
+  // "move 1-10 ayush" ya "move 5,8 ayush"
+  const moveSellerMatch = text.match(new RegExp(`^move\\s+([\\d,\\s-]+?)\\s+(${SELLERS_LIST.join("|")})$`, "i"));
+  if (moveSellerMatch) {
+    const ids = parseMultiIdsInput(moveSellerMatch[1]);
+    if (ids.length) return { action: "SET_SELLER", ids, seller: moveSellerMatch[2].toUpperCase() };
+  }
 
   if (/^(free\s*a+d+h+a+r+|a+d+h+a+r+\s*free)$/i.test(text)) return { action: "SELLER_VIEW", seller: "UNKNOWN" };
   const sMatch = text.match(new RegExp(`^(${SELLERS_LIST.join("|")})(?:\\s+(not\\s*active|pass\\s*changed?|stock|sold|solds|unverified|all|total|list|ids|accounts?))?$`, "i"));
@@ -1828,7 +1854,7 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
   const systemPrompt = `You are Jarviis, an ultra-intelligent AI companion & ID Manager.
 ACTIVE PERSONA / TONE SETTING: ${userTone}
 
-Sellers: HARDIK, MANISH, ANUJ, RAKESH, UNKNOWN.
+Sellers: HARDIK, MANISH, ANUJ, RAKESH, AYUSH, UNKNOWN.
 Default bucket for new IDs is "not_active" (unless user explicitly says stock/sold/personal/unverified/pass_changed).
 "BY HARDIK/SEETARAM" => SELLER=HARDIK, SUB_USER=SEETARAM. Otherwise UNKNOWN.
 
@@ -1837,16 +1863,17 @@ ${dbSnapshot}
 
 Reply using ONE exact plain-text format (NO ** bold around keys):
 1. ACTION: SELLERS_MENU
-2. ACTION: SELLER_VIEW\nSELLER: <HARDIK/MANISH/ANUJ/RAKESH/UNKNOWN>
+2. ACTION: SELLER_VIEW\nSELLER: <HARDIK/MANISH/ANUJ/RAKESH/AYUSH/UNKNOWN>
 3. ACTION: SELLER_LIST\nSELLER: <...>\nBUCKET: <not_active/stock/all/sold/unverified/pass_changed>
 4. ACTION: ADD_BULK\nBUCKET: <${allowedBuckets}>\nDAYS: <num or 0>\nITEMS:\n<user> | <pass> | <email or NONE> | <phone or NONE> | <SELLER> | <SUB_USER or NONE>
 5. ACTION: SELL_ID\nIDS: <comma IDs>\nDAYS: <num or 0>
 6. ACTION: SET_BUCKET\nIDS: <comma IDs>\nBUCKET: <${allowedBuckets}>
-7. ACTION: SEARCH_ID\nQUERY: <query>
-8. ACTION: LIST_IDS\nBUCKET: <${allowedBuckets}>
-9. ACTION: DELETE_ID\nIDS: <comma IDs>
-10. ACTION: SET_TONE\nTONE: <desc>\nREPLY: <confirm in new tone>
-11. REPLY: <natural reply matching user's tone without "CHAT:" prefix>`;
+7. ACTION: SET_SELLER\nIDS: <comma IDs>\nSELLER: <HARDIK/MANISH/ANUJ/RAKESH/AYUSH/UNKNOWN>
+8. ACTION: SEARCH_ID\nQUERY: <query>
+9. ACTION: LIST_IDS\nBUCKET: <${allowedBuckets}>
+10. ACTION: DELETE_ID\nIDS: <comma IDs>
+11. ACTION: SET_TONE\nTONE: <desc>\nREPLY: <confirm in new tone>
+12. REPLY: <natural reply matching user's tone without "CHAT:" prefix>`;
 
   let lastErr = "";
 
@@ -1944,6 +1971,11 @@ function parseTextBrainOutput(rawText) {
     const ids = (clean.match(/IDS?:\s*([^\n]+)/i)?.[1] || "").match(/\d+/g)?.map(Number) || [];
     if (ids.length) return { action: "SET_BUCKET", ids, bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "not_active" };
   }
+  if (/ACTION:\s*SET_SELLER/i.test(clean)) {
+    const ids = (clean.match(/IDS?:\s*([^\n]+)/i)?.[1] || "").match(/\d+/g)?.map(Number) || [];
+    const seller = normalizeSeller(clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim());
+    if (ids.length) return { action: "SET_SELLER", ids, seller };
+  }
   if (/ACTION:\s*SEARCH_ID/i.test(clean)) {
     const query = clean.match(/QUERY:\s*([^\n]+)/i)?.[1]?.trim();
     if (query) return { action: "SEARCH_ID", query };
@@ -2022,6 +2054,12 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       if (!isAdmin && (bucket === "my_personal" || bucket === "partner_personal" || bucket === "personal")) return sendTelegram(chatId, "⛔ Only Admin can manage Personal lists.", env);
       await applyBucketChange(intent.ids || [], bucket, chatId, null, fromId, isAdmin, roles, env, bgTasks);
       if (userText) queueHistorySave(fromId, userText, `[Moved Ids #${(intent.ids || []).join(",#")} to ${bucket}]`, env, bgTasks);
+      return;
+    }
+
+    case "SET_SELLER": {
+      await applySellerChange(intent.ids || [], intent.seller || "UNKNOWN", chatId, null, fromId, isAdmin, env);
+      if (userText) queueHistorySave(fromId, userText, `[Moved Ids #${(intent.ids || []).join(",#")} to seller ${intent.seller}]`, env, bgTasks);
       return;
     }
 
@@ -2116,7 +2154,7 @@ async function buildSellersMenu(env, isAdmin) {
     buttons: [
       [{ text: `Hardik (${counts.HARDIK.total})`, callback_data: "sview:HARDIK" }, { text: `Manish (${counts.MANISH.total})`, callback_data: "sview:MANISH" }],
       [{ text: `Anuj (${counts.ANUJ.total})`, callback_data: "sview:ANUJ" }, { text: `Rakesh (${counts.RAKESH.total})`, callback_data: "sview:RAKESH" }],
-      [{ text: `❓ Unknown (${counts.UNKNOWN.total})`, callback_data: "sview:UNKNOWN" }],
+      [{ text: `Ayush (${counts.AYUSH.total})`, callback_data: "sview:AYUSH" }, { text: `❓ Unknown (${counts.UNKNOWN.total})`, callback_data: "sview:UNKNOWN" }],
       footerRow(false),
     ],
   };
