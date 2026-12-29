@@ -78,7 +78,6 @@ async function handleIncomingOtp(request, env) {
     const seller = row ? normalizeSeller(row.supplier) : "UNKNOWN";
     const bucket = row ? resolveBucket(row) : null;
 
-    // Seller ko tabhi bhejo jab ID uske section (not_active / unverified / stock) mein ho — my_personal aur sold sirf Admin ko!
     const sellerCanReceive =
       seller !== "UNKNOWN" &&
       bucket !== "my_personal" &&
@@ -112,7 +111,7 @@ async function handleIncomingOtp(request, env) {
     if (adminChatId) {
       const routedTag = sellerChatId && sellerChatId !== adminChatId ? `${seller} + Admin` : seller;
       const adminLines = [
-        otp ? `🔑 <b>OTP:</b> <code>${escapeHtml(otp)}</code>` : `📧 <b>RAILONE MAIL</b>`,
+        otp ? `🔑 <b>OTP:</b> <code>${escapeHtml(otp)}</code>` : `📧 <b>OTP MAIL</b>`,
         `📧 <b>Outlook:</b> ${outlookLine}`,
         `${idInfoLine} • 🏷️ <b>${escapeHtml(routedTag)}</b>`,
         type ? `📌 <b>Type:</b> ${escapeHtml(type)}` : "",
@@ -122,7 +121,7 @@ async function handleIncomingOtp(request, env) {
 
     if (sellerChatId && sellerChatId !== adminChatId) {
       const sellerLines = [
-        otp ? `🔑 <b>OTP:</b> <code>${escapeHtml(otp)}</code>` : `📧 <b>RAILONE MAIL</b>`,
+        otp ? `🔑 <b>OTP:</b> <code>${escapeHtml(otp)}</code>` : `📧 <b>OTP MAIL</b>`,
         `📧 <b>Outlook:</b> ${outlookLine}`,
         idInfoLine,
         type ? `📌 <b>Type:</b> ${escapeHtml(type)}` : "",
@@ -2516,206 +2515,4 @@ function timeLeft(endMs, nowMs) {
   const days = Math.floor(hrs / 24);
   const remHrs = hrs % 24;
   return days > 0 ? `${days}d ${remHrs}h` : `${remHrs}h`;
-}
-```
-
----
-
-### 2️⃣ Step 2: Google Apps Script Update Karo (`Code.gs`)
-*(Bas apna **`TELEGRAM_BOT_TOKEN`**, **`TELEGRAM_CHAT_ID`**, aur **`WORKER_OTP_URL`** — Cloudflare Worker link ke aakhir mein `/otp` — daal kar **Save (💾)** kar dena! Agar kabhi Worker down ho toh yeh khud Admin ko direct Telegram bhej dega).*
-
-```javascript
-const TELEGRAM_BOT_TOKEN = "YOUR_BOT_TOKEN";
-const TELEGRAM_CHAT_ID = "YOUR_CHAT_ID";
-const WORKER_OTP_URL = "https://wtsp-id-bot.YOUR-SUBDOMAIN.workers.dev/otp";
-const ONLY_RAILONE = true;
-
-function checkGmailAndSendToTelegram() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
-
-  try {
-    const props = PropertiesService.getScriptProperties();
-    let sentIds = [];
-    try {
-      sentIds = JSON.parse(props.getProperty("SENT_IDS") || "[]");
-    } catch (e) {}
-
-    const seen = new Set(sentIds);
-    const threads = GmailApp.search("in:inbox is:unread newer_than:1h", 0, 15);
-    let dirty = false;
-
-    for (let i = threads.length - 1; i >= 0; i--) {
-      const msgs = threads[i].getMessages();
-      for (const msg of msgs) {
-        if (!msg.isUnread()) continue;
-
-        const id = msg.getId();
-        if (seen.has(id)) {
-          msg.markRead();
-          continue;
-        }
-
-        const from = msg.getFrom() || "";
-        const subject = msg.getSubject() || "";
-        const body = msg.getPlainBody() || stripHtml(msg.getBody() || "");
-
-        if (ONLY_RAILONE && !/railone|cris\.org\.in/i.test(from + "\n" + subject + "\n" + body)) {
-          continue;
-        }
-
-        const info = parseMail(from, subject, body);
-        if (ONLY_RAILONE && !info.otp) continue;
-
-        if (routeViaWorker(info) || sendFallbackTg(info)) {
-          msg.markRead();
-          sentIds.push(id);
-          seen.add(id);
-          dirty = true;
-        }
-      }
-    }
-
-    if (dirty) {
-      props.setProperty("SENT_IDS", JSON.stringify(sentIds.slice(-80)));
-    }
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function routeViaWorker(info) {
-  if (!WORKER_OTP_URL || WORKER_OTP_URL.includes("YOUR-SUBDOMAIN")) return false;
-
-  try {
-    const res = UrlFetchApp.fetch(WORKER_OTP_URL, {
-      method: "post",
-      contentType: "application/json",
-      headers: { "x-otp-secret": TELEGRAM_BOT_TOKEN },
-      payload: JSON.stringify(info),
-      muteHttpExceptions: true,
-    });
-    return res.getResponseCode() === 200;
-  } catch (e) {
-    return false;
-  }
-}
-
-function sendFallbackTg(info) {
-  const outlook = info.name
-    ? `<code>${esc(info.email)}</code> (${esc(info.name)})`
-    : `<code>${esc(info.email)}</code>`;
-
-  const lines = [
-    info.otp ? `\uD83D\uDD11 <b>OTP:</b> <code>${esc(info.otp)}</code>` : `\uD83D\uDCE7 <b>RAILONE MAIL</b>`,
-    `\uD83D\uDCE7 <b>Outlook:</b> ${outlook}`,
-  ];
-  if (info.type) lines.push(`\uD83D\uDCCC <b>Type:</b> ${esc(info.type)}`);
-
-  return sendTg(lines.join("\n"), info.otp);
-}
-
-function parseMail(fromHeader, subject, rawBody) {
-  const text = String(rawBody || "").replace(/https?:\/\/\S+/gi, " ").replace(/\r/g, "");
-  let otp = null;
-  let type = "";
-
-  const m = text.match(/OTP\s+for\s+([^\n.]{2,40}?)\s+is\s+(?<!\d)(\d{4,8})(?!\d)/i);
-  if (m) {
-    type = m[1].trim();
-    type = type.charAt(0).toUpperCase() + type.slice(1);
-    otp = m[2];
-  }
-
-  if (!otp) {
-    const kw = (subject + "\n" + text).match(
-      /(?:otp|one[- ]time\s*password|verification\s*code|code\s+is)[^0-9]{0,30}(?<!\d)(\d{4,8})(?!\d)/i
-    );
-    if (kw) otp = kw[1];
-  }
-
-  if (!otp) {
-    const fallback = text.match(/(?<!\d)(\d{6})(?!\d)/);
-    if (fallback) otp = fallback[1];
-  }
-
-  let email = "";
-  let name = "";
-  const outer = extractEmail(fromHeader);
-
-  if (outer && !/cris\.org\.in|railone/i.test(outer)) {
-    email = outer;
-    const rawName = fromHeader.replace(/<[^>]*>/g, "").replace(/["']/g, "").trim();
-    if (rawName && rawName.toLowerCase() !== outer.toLowerCase() && !rawName.includes("@")) {
-      name = rawName;
-    }
-  } else {
-    const toLine = String(rawBody || "").match(/^To:\s*([^\n]+)/im);
-    email = (toLine && extractEmail(toLine[1])) || outer || "Unknown";
-  }
-
-  return { otp, type, email, name };
-}
-
-function testSend() {
-  const sample = {
-    otp: "440703",
-    type: "Changing password",
-    email: "saritasln29@outlook.com",
-    name: "Sarita Sln",
-  };
-  Logger.log(routeViaWorker(sample) ? "ROUTED VIA WORKER" : "FALLBACK DIRECT TG");
-}
-
-function sendTg(html, otp) {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-  const body = {
-    chat_id: TELEGRAM_CHAT_ID,
-    text: html,
-    parse_mode: "HTML",
-    disable_web_page_preview: true,
-  };
-
-  if (otp) {
-    body.reply_markup = {
-      inline_keyboard: [[{
-        text: `\uD83D\uDCCB COPY OTP (${otp})`,
-        copy_text: { text: String(otp) },
-      }]],
-    };
-  }
-
-  const res = UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: JSON.stringify(body),
-    muteHttpExceptions: true,
-  });
-
-  if (res.getResponseCode() === 200) return true;
-
-  const retry = UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: JSON.stringify({
-      chat_id: TELEGRAM_CHAT_ID,
-      text: stripHtml(html),
-      disable_web_page_preview: true,
-    }),
-    muteHttpExceptions: true,
-  });
-  return retry.getResponseCode() === 200;
-}
-
-function extractEmail(str) {
-  const m = String(str || "").match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/);
-  return m ? m[0].toLowerCase() : "";
-}
-
-function stripHtml(html) {
-  return String(html || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ");
-}
-
-function esc(str) {
-  return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
