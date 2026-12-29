@@ -4,6 +4,7 @@ const toneRam = new Map();
 const trackModeRam = new Map();
 const sellerAddRam = new Map();
 const modelCooldown = new Map();
+const pendingLocks = new Set();
 let recentIdsRam = null;
 let migrated = false;
 let commandsSet = false;
@@ -115,7 +116,7 @@ async function handleIncomingOtp(request, env) {
     const name = String(body.name || "").trim();
 
     const row = email
-      ? await env.DB.prepare("SELECT * FROM accounts WHERE LOWER(email) = ? ORDER BY id DESC LIMIT 1").bind(email).first()
+      ? await env.DB.prepare("SELECT * FROM accounts WHERE LOWER(TRIM(email)) = ? ORDER BY id DESC LIMIT 1").bind(email).first()
       : null;
 
     const roles = getRoles(env);
@@ -560,14 +561,14 @@ async function handleUpdate(update, env) {
       return;
     }
 
+    // Seller Add Id mode -> ALWAYS shows choice menu (Stock / Not Active / Sold / etc.) with Seller locked!
     const pendingSeller = sellerAddRam.get(fromId);
     if (pendingSeller) {
       if (!/^(\/|👤|👥|⏳|🟢|🤝|❌|🔐|🏷️|📱|📧|⚡|⚠️|🧹|↩️)/.test(finalText)) {
         const parsedBatch = parseManualSellerBatch(finalText, pendingSeller, isAdmin);
         if (parsedBatch) {
           sellerAddRam.set(fromId, null);
-          await executeIntent(parsedBatch, chatId, fromId, isAdmin, roles, env, finalText, bgTasks);
-          await deleteTelegramMessage(chatId, userMsgId, env);
+          await stagePendingBatch(parsedBatch, fromId, chatId, userMsgId, isAdmin, env, pendingSeller);
           await Promise.allSettled(bgTasks);
           return;
         }
@@ -608,7 +609,7 @@ async function handleUpdate(update, env) {
     if (!/\s/.test(finalText) && finalText.length >= 3 && !/^(hi|hii|hello|hey|ok|okay|yes|no|bye|thanks|thank|how|what|who|bhai|kya|haan)$/i.test(finalText)) {
       const privacySql = isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')";
       const hit = await env.DB.prepare(
-        `SELECT id FROM accounts WHERE (LOWER(username) = ? OR phone LIKE ? OR LOWER(email) = ?)${privacySql} LIMIT 1`
+        `SELECT id FROM accounts WHERE (LOWER(TRIM(username)) = ? OR phone LIKE ? OR LOWER(TRIM(email)) = ?)${privacySql} LIMIT 1`
       ).bind(finalText.toLowerCase(), `${finalText}%`, finalText.toLowerCase()).first();
       if (hit) {
         await executeIntent({ action: "SEARCH_ID", query: finalText }, chatId, fromId, isAdmin, roles, env, finalText, bgTasks);
@@ -666,7 +667,7 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
 
   if (candUser && candPass) {
     const row = await env.DB.prepare(
-      "SELECT * FROM accounts WHERE LOWER(username) = ? AND UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal') LIMIT 1"
+      "SELECT * FROM accounts WHERE LOWER(TRIM(username)) = ? AND UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal') LIMIT 1"
     ).bind(candUser.toLowerCase(), sellerName).first();
 
     if (row) {
@@ -696,10 +697,10 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
   const q = text.replace(/^(?:no|num|number|phone|mail|email|search|find)\s+/i, "").trim();
   const res = /^\d{4,6}$/.test(q)
     ? await env.DB.prepare(
-        "SELECT * FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal') AND (phone LIKE ? OR LOWER(username) LIKE ?) ORDER BY id DESC LIMIT 20"
+        "SELECT * FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal') AND (phone LIKE ? OR LOWER(TRIM(username)) LIKE ?) ORDER BY id DESC LIMIT 20"
       ).bind(sellerName, `${q}%`, `%${q.toLowerCase()}%`).all()
     : await env.DB.prepare(
-        "SELECT * FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal') AND (phone LIKE ? OR LOWER(email) LIKE ? OR LOWER(username) LIKE ? OR LOWER(COALESCE(sub_user,'')) LIKE ?) ORDER BY id DESC LIMIT 20"
+        "SELECT * FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal') AND (phone LIKE ? OR LOWER(TRIM(email)) LIKE ? OR LOWER(TRIM(username)) LIKE ? OR LOWER(COALESCE(sub_user,'')) LIKE ?) ORDER BY id DESC LIMIT 20"
       ).bind(sellerName, `%${q}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`).all();
 
   const rows = res.results || [];
@@ -883,125 +884,166 @@ async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
 }
 
 // ===================== PENDING BATCH STAGING =====================
-async function stagePendingBatch(batch, fromId, chatId, userMsgId, isAdmin, env) {
-  const items = (batch.items || []).slice(0, 30);
+function buildStagingButtons(tok, isAdmin) {
+  return isAdmin
+    ? [
+        [{ text: "🟢 Stock (By Seller)", callback_data: `pb:stock_auto:${tok}` }, { text: "⏳ Not Active (By Seller)", callback_data: `pb:na_auto:${tok}` }],
+        [{ text: "👤 My Personal", callback_data: `pb:my_personal:${tok}` }, { text: "👥 Partner Personal", callback_data: `pb:partner_personal:${tok}` }],
+        [{ text: "🤝 Sold", callback_data: `pb:askdays:${tok}` }, { text: "❌ Unverified", callback_data: `pb:unverified:${tok}` }],
+        [{ text: "🔐 Pass Changed", callback_data: `pb:pass_changed:${tok}` }, { text: "🗑️ Cancel", callback_data: `pb:cancel:${tok}` }],
+      ]
+    : [
+        [{ text: "🟢 Stock (By Seller)", callback_data: `pb:stock_auto:${tok}` }, { text: "⏳ Not Active (By Seller)", callback_data: `pb:na_auto:${tok}` }],
+        [{ text: "🤝 Sold", callback_data: `pb:askdays:${tok}` }, { text: "❌ Unverified", callback_data: `pb:unverified:${tok}` }],
+        [{ text: "🔐 Pass Changed", callback_data: `pb:pass_changed:${tok}` }, { text: "🗑️ Cancel", callback_data: `pb:cancel:${tok}` }],
+      ];
+}
+
+async function stagePendingBatch(batch, fromId, chatId, userMsgId, isAdmin, env, lockedSeller = null) {
+  const rawItems = (batch.items || []).slice(0, 30);
+  if (!rawItems.length) return;
+
+  // Dedupe within the incoming message itself
+  const seenInMsg = new Set();
+  const items = [];
+  let inMsgDupCount = 0;
+  for (const it of rawItems) {
+    const u = String(it.username || "").trim();
+    const key = u.toLowerCase();
+    if (!u || !it.password) continue;
+    if (seenInMsg.has(key)) { inMsgDupCount++; continue; }
+    seenInMsg.add(key);
+    items.push({ ...it, username: u, supplier: lockedSeller ? normalizeSeller(lockedSeller) : normalizeSeller(it.supplier) });
+  }
   if (!items.length) return;
+
+  // Check duplicates already in DB right now
+  const lowerNames = items.map((it) => it.username.toLowerCase());
+  const placeholders = lowerNames.map(() => "?").join(",");
+  const existRes = await env.DB.prepare(
+    `SELECT id, username, category, status, shared_with, supplier FROM accounts WHERE LOWER(TRIM(username)) IN (${placeholders})`
+  ).bind(...lowerNames).all();
+  const existingSet = new Set((existRes.results || []).map((r) => r.username.trim().toLowerCase()));
+  const dupDbCount = items.filter((it) => existingSet.has(it.username.toLowerCase())).length;
+  const freshItems = items.filter((it) => !existingSet.has(it.username.toLowerCase()));
+
+  if (!freshItems.length) {
+    await deleteTelegramMessage(chatId, userMsgId, env);
+    const dLines = (existRes.results || []).slice(0, 12).map((e) =>
+      (!isAdmin && isAdminPrivate(e))
+        ? `• <code>${escapeHtml(e.username)}</code> (already saved)`
+        : `• <b>#${e.id}</b> <code>${escapeHtml(e.username)}</code> (${displaySeller(e.supplier)} • ${displayBucket(resolveBucket(e))})`
+    );
+    return sendTelegram(chatId, `⚠️ <b>All ${items.length} Id(s) Already Exist (Skipped)!</b>\n${dLines.join("\n")}`, env, [footerRow(false)]);
+  }
 
   const tok = Date.now().toString(36).slice(-6);
   await env.DB.prepare("INSERT OR REPLACE INTO bot_meta (k, v) VALUES (?, ?)")
-    .bind(`pend_${fromId}`, JSON.stringify({ tok, userMsgId, items, soldDays: Number(batch.soldDays) || 0 }))
+    .bind(`pend_${fromId}`, JSON.stringify({ tok, userMsgId, items: freshItems, soldDays: Number(batch.soldDays) || 0, skippedDb: dupDbCount, skippedMsg: inMsgDupCount }))
     .run();
 
   const counts = {};
-  for (const it of items) counts[displaySeller(it.supplier)] = (counts[displaySeller(it.supplier)] || 0) + 1;
+  for (const it of freshItems) counts[displaySeller(it.supplier)] = (counts[displaySeller(it.supplier)] || 0) + 1;
   const breakdown = Object.entries(counts).map(([k, v]) => `• ${k === "Unknown" ? "❓" : "🏷️"} <b>${k}:</b> ${v} Id(s)`).join("\n");
 
-  const subPreview = items.filter((it) => it.sub_user).slice(0, 3)
+  const subPreview = freshItems.filter((it) => it.sub_user).slice(0, 3)
     .map((it) => `<code>${escapeHtml(it.username)}</code> → User: <b>${escapeHtml(it.sub_user)}</b>`)
     .join("\n");
 
+  const totalSkipped = dupDbCount + inMsgDupCount;
   const msg = [
-    `📥 <b>${items.length} Id${items.length > 1 ? "s" : ""} Detected — Ready To Save</b>`,
+    `📥 <b>${freshItems.length} New Id${freshItems.length > 1 ? "s" : ""} Ready To Save</b>${lockedSeller ? ` <i>(${displaySeller(lockedSeller)})</i>` : ""}`,
     `━━━━━━━━━━━━━━━━━━`,
     breakdown,
+    totalSkipped > 0 ? `⚠️ <b>${totalSkipped} Duplicate(s) Auto-Skipped</b>` : "",
     subPreview ? `\n${subPreview}` : "",
     batch.soldDays > 0 ? `\n⏳ Detected Days: <b>${batch.soldDays}d</b>` : "",
     `━━━━━━━━━━━━━━━━━━`,
-    `<i>Auto-Sort saves under each Seller in <b>⏳ Not Active</b> &amp; erases raw message:</i>`,
+    `<i>Choose bucket (every Id stays saved under its own Seller):</i>`,
   ].filter(Boolean).join("\n");
 
-  const buttons = isAdmin
-    ? [
-        [{ text: "🏷️ Sellers → Not Active (Auto-Sort)", callback_data: `pb:auto:${tok}` }],
-        [{ text: "👤 My Personal", callback_data: `pb:my_personal:${tok}` }, { text: "👥 Partner Personal", callback_data: `pb:partner_personal:${tok}` }],
-        [{ text: "🟢 Stock", callback_data: `pb:stock:${tok}` }, { text: "🤝 Sold", callback_data: `pb:askdays:${tok}` }],
-        [{ text: "❌ Unverified", callback_data: `pb:unverified:${tok}` }, { text: "🔐 Pass Changed", callback_data: `pb:pass_changed:${tok}` }],
-        [{ text: "🗑️ Cancel", callback_data: `pb:cancel:${tok}` }],
-      ]
-    : [
-        [{ text: "🏷️ Sellers → Not Active (Auto-Sort)", callback_data: `pb:auto:${tok}` }],
-        [{ text: "🟢 Stock", callback_data: `pb:stock:${tok}` }, { text: "🤝 Sold", callback_data: `pb:askdays:${tok}` }],
-        [{ text: "❌ Unverified", callback_data: `pb:unverified:${tok}` }, { text: "🔐 Pass Changed", callback_data: `pb:pass_changed:${tok}` }],
-        [{ text: "🗑️ Cancel", callback_data: `pb:cancel:${tok}` }],
-      ];
-
-  await sendTelegram(chatId, msg, env, buttons);
+  await sendTelegram(chatId, msg, env, buildStagingButtons(tok, isAdmin));
 }
 
 async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, isAdmin, roles, env, bgTasks) {
-  const meta = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = ?").bind(`pend_${fromId}`).first();
-  if (!meta?.v) return editTelegramText(chatId, menuMsgId, "⚠️ This batch was already saved or replaced.", [footerRow(false)], env);
+  const lockKey = `${fromId}_${tok}`;
+  if (pendingLocks.has(lockKey)) return;
+  pendingLocks.add(lockKey);
 
-  let pending;
-  try { pending = JSON.parse(meta.v); } catch { return; }
-  if (pending.tok !== tok) return editTelegramText(chatId, menuMsgId, "⚠️ This menu expired (a newer batch was sent).", [footerRow(false)], env);
+  try {
+    const meta = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = ?").bind(`pend_${fromId}`).first();
+    if (!meta?.v) return editTelegramText(chatId, menuMsgId, "⚠️ This batch was already saved or replaced.", [footerRow(false)], env);
 
-  await env.DB.prepare("DELETE FROM bot_meta WHERE k = ?").bind(`pend_${fromId}`).run();
+    let pending;
+    try { pending = JSON.parse(meta.v); } catch { return; }
+    if (pending.tok !== tok) return editTelegramText(chatId, menuMsgId, "⚠️ This menu expired (a newer batch was sent).", [footerRow(false)], env);
 
-  if (mode === "cancel") {
+    await env.DB.prepare("DELETE FROM bot_meta WHERE k = ?").bind(`pend_${fromId}`).run();
+
+    if (mode === "cancel") {
+      await deleteTelegramMessage(chatId, pending.userMsgId, env);
+      return editTelegramText(chatId, menuMsgId, "🗑️ <b>Batch Cancelled.</b> Nothing saved.", [footerRow(false)], env);
+    }
+
+    const mappedMode = mode === "stock_auto" || mode === "stock"
+      ? "stock"
+      : (mode === "na_auto" || mode === "auto" || mode === "not_active" ? "not_active" : mode);
+
+    const items = pending.items.map((it) => {
+      let cat = mode === "auto" ? (it.category || "not_active") : mappedMode;
+      if (!isAdmin && (cat === "my_personal" || cat === "partner_personal")) cat = "stock";
+      return { ...it, category: cat, supplier: normalizeSeller(it.supplier) };
+    });
+
+    const soldDays = mappedMode === "sold" ? (days || pending.soldDays || 0) : 0;
+    const { saved, duplicates, sellerCount } = await saveBulkItemsToDb(items, soldDays, fromId, isAdmin, roles, env, bgTasks);
     await deleteTelegramMessage(chatId, pending.userMsgId, env);
-    return editTelegramText(chatId, menuMsgId, "🗑️ <b>Batch Cancelled.</b> Nothing saved.", [footerRow(false)], env);
-  }
 
-  const items = pending.items.map((it) => {
-    let cat = mode === "auto" ? (it.category || "not_active") : mode;
-    if (!isAdmin && (cat === "my_personal" || cat === "partner_personal")) cat = "not_active";
-    return { ...it, category: cat };
-  });
+    const lines = [];
+    if (saved.length > 0) {
+      await saveUndoState(fromId, {
+        type: "delete_ids",
+        ids: saved.map((s) => s.id),
+        desc: `Removed ${saved.length} newly saved Id(s) (#${saved[0].id}${saved.length > 1 ? `-#${saved[saved.length - 1].id}` : ""}).`,
+      }, env);
 
-  const soldDays = mode === "sold" ? (days || pending.soldDays || 0) : (mode === "auto" ? (pending.soldDays || 0) : 0);
-  const { saved, duplicates, sellerCount } = await saveBulkItemsToDb(items, soldDays, fromId, isAdmin, roles, env, bgTasks);
-  await deleteTelegramMessage(chatId, pending.userMsgId, env);
-
-  const lines = [];
-  if (saved.length > 0) {
-    await saveUndoState(fromId, {
-      type: "delete_ids",
-      ids: saved.map((s) => s.id),
-      desc: `Removed ${saved.length} newly saved Id(s) (#${saved[0].id}${saved.length > 1 ? `-#${saved[saved.length - 1].id}` : ""}).`,
-    }, env);
-
-    const destLabel = mode === "auto"
-      ? "Not Active (Auto-Sorted)"
-      : displayBucket(mode) + (soldDays > 0 ? ` (${soldDays}d)` : "");
-
-    lines.push(`✅ <b>${saved.length} Id${saved.length > 1 ? "s" : ""} Saved → ${escapeHtml(destLabel)}!</b>`);
-    lines.push(`<i>Raw message above erased automatically.</i>`);
-    lines.push(`━━━━━━━━━━━━━━━━━━`);
-    for (const [sName, cnt] of Object.entries(sellerCount)) {
-      lines.push(`• ${sName === "UNKNOWN" ? "❓" : "🏷️"} <b>${displaySeller(sName)}:</b> ${cnt} Id(s)`);
+      const destLabel = displayBucket(mappedMode) + (soldDays > 0 ? ` (${soldDays}d)` : "");
+      lines.push(`✅ <b>${saved.length} Id${saved.length > 1 ? "s" : ""} Saved → ${escapeHtml(destLabel)}!</b>`);
+      lines.push(`<i>Raw message erased automatically.</i>`);
+      lines.push(`━━━━━━━━━━━━━━━━━━`);
+      for (const [sName, cnt] of Object.entries(sellerCount)) {
+        lines.push(`• ${sName === "UNKNOWN" ? "❓" : "🏷️"} <b>${displaySeller(sName)}:</b> ${cnt} Id(s)`);
+      }
+    } else {
+      lines.push(`⚠️ <b>No new Ids saved.</b>`);
     }
-  } else {
-    lines.push(`⚠️ <b>No new Ids saved.</b>`);
-  }
 
-  if (duplicates.length > 0) {
-    lines.push(`\n⚠️ <b>${duplicates.length} Duplicate(s) Skipped:</b>`);
-    for (const d of duplicates.slice(0, 10)) {
-      if (!d.existing) lines.push(`• <code>${escapeHtml(d.username)}</code> (dup in message)`);
-      else if (!isAdmin && isAdminPrivate(d.existing)) lines.push(`• <code>${escapeHtml(d.existing.username)}</code> (reserved)`);
-      else lines.push(`• <b>#${d.existing.id}</b> <code>${escapeHtml(d.existing.username)}</code> (${displayBucket(resolveBucket(d.existing))})`);
+    const totalDups = duplicates.length + (Number(pending.skippedDb) || 0) + (Number(pending.skippedMsg) || 0);
+    if (totalDups > 0) {
+      lines.push(`\n⚠️ <b>${totalDups} Duplicate(s) Skipped</b>`);
     }
-  }
 
-  const jumpBtns = [];
-  if (saved.length > 0) {
-    const copyRow = await makeSmartCopyRow(saved, saved.map((s) => s.password), env);
-    if (copyRow) jumpBtns.push(copyRow);
-  }
-  const sellerNames = Object.keys(sellerCount);
-  for (let i = 0; i < sellerNames.length; i += 2) {
-    const s1 = sellerNames[i];
-    const row = [{ text: `${s1 === "UNKNOWN" ? "❓" : "🏷️"} ${displaySeller(s1)} (${sellerCount[s1]})`, callback_data: `sview:${s1}` }];
-    if (sellerNames[i + 1]) {
-      const s2 = sellerNames[i + 1];
-      row.push({ text: `${s2 === "UNKNOWN" ? "❓" : "🏷️"} ${displaySeller(s2)} (${sellerCount[s2]})`, callback_data: `sview:${s2}` });
+    const jumpBtns = [];
+    if (saved.length > 0) {
+      const copyRow = await makeSmartCopyRow(saved, saved.map((s) => s.password), env);
+      if (copyRow) jumpBtns.push(copyRow);
     }
-    jumpBtns.push(row);
-  }
-  jumpBtns.push(footerRow(saved.length > 0));
+    const sellerNames = Object.keys(sellerCount);
+    for (let i = 0; i < sellerNames.length; i += 2) {
+      const s1 = sellerNames[i];
+      const row = [{ text: `${s1 === "UNKNOWN" ? "❓" : "🏷️"} ${displaySeller(s1)} (${sellerCount[s1]})`, callback_data: `sview:${s1}` }];
+      if (sellerNames[i + 1]) {
+        const s2 = sellerNames[i + 1];
+        row.push({ text: `${s2 === "UNKNOWN" ? "❓" : "🏷️"} ${displaySeller(s2)} (${sellerCount[s2]})`, callback_data: `sview:${s2}` });
+      }
+      jumpBtns.push(row);
+    }
+    jumpBtns.push(footerRow(saved.length > 0));
 
-  await editTelegramText(chatId, menuMsgId, lines.join("\n").slice(0, 4000), jumpBtns, env);
+    await editTelegramText(chatId, menuMsgId, lines.join("\n").slice(0, 4000), jumpBtns, env);
+  } finally {
+    pendingLocks.delete(lockKey);
+  }
 }
 
 // ===================== CLICKABLE BUTTONS HANDLER =====================
@@ -1137,23 +1179,8 @@ async function handleCallback(cb, env, roles) {
           [{ text: "⬅️ Back", callback_data: `pb:back:${tok}` }],
         ], env);
       } else if (action === "back") {
-        const tok = parts[2];
         await answerCallback(cb.id, "Back", env);
-        const backBtns = isAdmin
-          ? [
-              [{ text: "🏷️ Sellers → Not Active (Auto-Sort)", callback_data: `pb:auto:${tok}` }],
-              [{ text: "👤 My Personal", callback_data: `pb:my_personal:${tok}` }, { text: "👥 Partner Personal", callback_data: `pb:partner_personal:${tok}` }],
-              [{ text: "🟢 Stock", callback_data: `pb:stock:${tok}` }, { text: "🤝 Sold", callback_data: `pb:askdays:${tok}` }],
-              [{ text: "❌ Unverified", callback_data: `pb:unverified:${tok}` }, { text: "🔐 Pass Changed", callback_data: `pb:pass_changed:${tok}` }],
-              [{ text: "🗑️ Cancel", callback_data: `pb:cancel:${tok}` }],
-            ]
-          : [
-              [{ text: "🏷️ Sellers → Not Active (Auto-Sort)", callback_data: `pb:auto:${tok}` }],
-              [{ text: "🟢 Stock", callback_data: `pb:stock:${tok}` }, { text: "🤝 Sold", callback_data: `pb:askdays:${tok}` }],
-              [{ text: "❌ Unverified", callback_data: `pb:unverified:${tok}` }, { text: "🔐 Pass Changed", callback_data: `pb:pass_changed:${tok}` }],
-              [{ text: "🗑️ Cancel", callback_data: `pb:cancel:${tok}` }],
-            ];
-        await editTelegramMarkup(chatId, msgId, backBtns, env);
+        await editTelegramMarkup(chatId, msgId, buildStagingButtons(parts[2], isAdmin), env);
       } else {
         const tok = parts[2];
         if (!isAdmin && (action === "my_personal" || action === "partner_personal")) {
@@ -1256,10 +1283,9 @@ async function handleCallback(cb, env, roles) {
       await sendTelegram(chatId, [
         `➕ <b>Add Ids To ${escapeHtml(sTitle)}</b>`,
         `━━━━━━━━━━━━━━━━━━`,
-        `Paste up to <b>20+ Ids</b> now (saved in <b>⏳ Not Active</b> under <b>${escapeHtml(sTitle)}</b> &amp; raw message deleted):`,
+        `Paste up to <b>20+ Ids</b> now — then pick <b>Stock</b> / <b>Not Active</b> / etc. (saved under <b>${escapeHtml(sTitle)}</b>):`,
         ``,
-        `• 4-line blocks (e.g. <code>8175887878 BY ${seller}/SEETARAM</code>)`,
-        `• Single lines: <code>user1 pass1</code> or <code>user1 pass1 mail@gmail.com 9876543210</code>`,
+        `• 4-line blocks or <code>user1 pass1 mail@outlook.com 9876543210</code>`,
       ].join("\n"), env, [[{ text: `⬅️ Back to ${sTitle}`, callback_data: `sview:${seller}` }, { text: "🏠 Menu", callback_data: "menu:main" }]]);
       break;
     }
@@ -1344,38 +1370,44 @@ async function handleCallback(cb, env, roles) {
   await Promise.allSettled(bgTasks);
 }
 
-// ===================== CORE DB BULK SAVE =====================
+// ===================== CORE DB BULK SAVE (STRICT NO DUPLICATES) =====================
 async function saveBulkItemsToDb(items, days, fromId, isAdmin, roles, env, bgTasks) {
   recentIdsRam = null;
   const now = Date.now();
   const endAt = days > 0 ? now + Math.round(days * 86400000) : null;
 
-  const uniqueLowerNames = [...new Set(items.map((it) => it.username.toLowerCase()))];
+  const cleanedItems = items
+    .map((it) => ({ ...it, username: String(it.username || "").trim(), password: String(it.password || "").trim() }))
+    .filter((it) => it.username && it.password);
+
+  if (!cleanedItems.length) return { saved: [], duplicates: [], sellerCount: {} };
+
+  const uniqueLowerNames = [...new Set(cleanedItems.map((it) => it.username.toLowerCase()))];
   const placeholders = uniqueLowerNames.map(() => "?").join(",");
   const existRes = await env.DB.prepare(
-    `SELECT id, username, category, status, shared_with, supplier FROM accounts WHERE LOWER(username) IN (${placeholders})`
+    `SELECT id, username, category, status, shared_with, supplier FROM accounts WHERE LOWER(TRIM(username)) IN (${placeholders})`
   ).bind(...uniqueLowerNames).all();
 
   const existingMap = new Map();
-  for (const r of (existRes.results || [])) existingMap.set(r.username.toLowerCase(), r);
+  for (const r of (existRes.results || [])) existingMap.set(r.username.trim().toLowerCase(), r);
 
   const batchSeen = new Set();
   const toInsert = [];
   const duplicates = [];
 
-  for (const it of items) {
+  for (const it of cleanedItems) {
     const key = it.username.toLowerCase();
     if (existingMap.has(key)) { duplicates.push({ username: it.username, existing: existingMap.get(key) }); continue; }
     if (batchSeen.has(key)) { duplicates.push({ username: it.username, existing: null }); continue; }
     batchSeen.add(key);
 
-    let cat = it.category || "not_active";
-    if (!isAdmin && (cat === "my_personal" || cat === "partner_personal" || cat === "personal")) cat = "not_active";
+    let cat = it.category || "stock";
+    if (!isAdmin && (cat === "my_personal" || cat === "partner_personal" || cat === "personal")) cat = "stock";
 
-    let st = "not_active";
-    if (cat === "unverified") st = "unverified";
+    let st = "verified";
+    if (cat === "not_active") st = "not_active";
+    else if (cat === "unverified") st = "unverified";
     else if (cat === "pass_changed") st = "pass_changed";
-    else if (cat === "stock" || cat === "sold" || cat === "my_personal" || cat === "partner_personal") st = "verified";
 
     toInsert.push({
       ...it,
@@ -1573,13 +1605,13 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
         else if (!phone && /^(?:\+?91)?(\d{7,12})$/.test(tok)) phone = tok.replace(/^\+?91(?=\d{10}$)/, "");
         else if (!/^(?:by|free|adhar|aadhar|unknown)$/i.test(tok)) creds.push(tok);
       }
-      if (creds.length >= 2) items.push({ username: creds[0], password: creds[1], email, phone, supplier: sellerName, sub_user, status: "not_active", category: "not_active" });
+      if (creds.length >= 2) items.push({ username: creds[0], password: creds[1], email, phone, supplier: sellerName, sub_user, status: "verified", category: "stock" });
     } else if (tokens.length === 1) singleTokens.push(tokens[0]);
   }
 
   if (!items.length && singleTokens.length >= 2 && singleTokens.length % 2 === 0) {
     for (let i = 0; i < singleTokens.length; i += 2) {
-      items.push({ username: singleTokens[i], password: singleTokens[i + 1], email: null, phone: null, supplier: sellerName, sub_user: null, status: "not_active", category: "not_active" });
+      items.push({ username: singleTokens[i], password: singleTokens[i + 1], email: null, phone: null, supplier: sellerName, sub_user: null, status: "verified", category: "stock" });
     }
   }
 
@@ -1587,7 +1619,7 @@ function parseManualSellerBatch(text, sellerName, isAdmin) {
   return { action: "ADD_BULK", items: items.slice(0, 30), soldDays: 0, fromSellerAdd: sellerName };
 }
 
-// ===================== SMART BLOCK PARSER =====================
+// ===================== SMART BLOCK PARSER (4-LINE + 5-LINE CARD SAFE!) =====================
 function parseSmartBlocks(text, isAdmin) {
   const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!rawLines.length) return null;
@@ -1623,13 +1655,30 @@ function parseSmartBlocks(text, isAdmin) {
 
       if (phoneMatch) {
         used.add(i); used.add(i + 1); used.add(i + 2); used.add(i + 3);
-        const rawTag = ((phoneMatch[2] || phoneMatch[3] || "")).trim();
+        let rawTag = ((phoneMatch[2] || phoneMatch[3] || "")).trim();
+
+        // Peek optional 5th line (e.g., copied "SELLER - AYUSH" or standalone "HARDIK" / "BY HARDIK/SEETARAM")
+        let jumped5 = false;
+        if (i + 4 < lines.length && !used.has(i + 4)) {
+          const raw5 = rawLines[i + 4] || "";
+          const l5 = lines[i + 4] || "";
+          const isSellerPrefix = /^SELLER\s*[-:]/i.test(raw5);
+          const isStandaloneTag = !isEmailLine(l5) && !matchPhoneLine(l5) &&
+            (detectNamedSeller(l5) || /^(?:by\s+)?(?:free\s*a+d+h+a+r+|a+d+h+a+r+\s*free|unknown)(?:\/[^\s]+)?$/i.test(l5)) &&
+            l5.split(/\s+/).length <= 3;
+          if (isSellerPrefix || isStandaloneTag) {
+            used.add(i + 4);
+            if (!rawTag) rawTag = l5;
+            jumped5 = true;
+          }
+        }
+
         const inlineTag = (pMatch[2] || "").toLowerCase();
         const isUnv = /^unv/i.test(inlineTag);
         const isVer = /^(?:ver|rev)/i.test(inlineTag) || /reverify|reverified/i.test(rawTag);
         const { supplier, sub_user } = parseSellerAndSubUser(rawTag);
         items.push({ username: u, password: pMatch[1], email, phone: phoneMatch[1], supplier, sub_user, status: isUnv ? "unverified" : (isVer ? "verified" : "not_active"), category: isUnv ? "unverified" : (isVer ? "stock" : "not_active") });
-        i += 3;
+        i += jumped5 ? 4 : 3;
       }
     }
   }
@@ -1758,6 +1807,7 @@ function tryLocalRegex(text, isAdmin) {
   if (/^(\/passchanged|🔐\s*pass\s*changed?|pass\s*changed?)$/i.test(text)) return { action: "LIST_IDS", bucket: "pass_changed" };
   if (/^(\/number|📱\s*number\s*track|number track|number|no track)$/i.test(text)) return { action: "OPEN_TRACK", mode: "number" };
   if (/^(\/gmail|📧\s*gmail\s*track|gmail track|gmail|mail track)$/i.test(text)) return { action: "OPEN_TRACK", mode: "gmail" };
+  if (/^(\/dups?|duplicates?)$/i.test(text)) return { action: "CHECK_DUPS" };
 
   // "move 1-10 ayush" ya "move 5,8 ayush"
   const moveSellerMatch = text.match(new RegExp(`^move\\s+([\\d,\\s-]+?)\\s+(${SELLERS_LIST.join("|")})$`, "i"));
@@ -1849,13 +1899,13 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
   }
 
   const [dbSnapshot, userTone] = await Promise.all([getRecentDbSnapshot(env, isAdmin), getUserTone(fromId, env)]);
-  const allowedBuckets = isAdmin ? "not_active/stock/my_personal/partner_personal/sold/unverified/pass_changed" : "not_active/stock/sold/unverified/pass_changed";
+  const allowedBuckets = isAdmin ? "stock/not_active/my_personal/partner_personal/sold/unverified/pass_changed" : "stock/not_active/sold/unverified/pass_changed";
 
   const systemPrompt = `You are Jarviis, an ultra-intelligent AI companion & ID Manager.
 ACTIVE PERSONA / TONE SETTING: ${userTone}
 
 Sellers: HARDIK, MANISH, ANUJ, RAKESH, AYUSH, UNKNOWN.
-Default bucket for new IDs is "not_active" (unless user explicitly says stock/sold/personal/unverified/pass_changed).
+Default bucket for new IDs is "stock" (unless user explicitly says not_active/sold/personal/unverified/pass_changed).
 "BY HARDIK/SEETARAM" => SELLER=HARDIK, SUB_USER=SEETARAM. Otherwise UNKNOWN.
 
 LIVE DATABASE SNAPSHOT:
@@ -1864,7 +1914,7 @@ ${dbSnapshot}
 Reply using ONE exact plain-text format (NO ** bold around keys):
 1. ACTION: SELLERS_MENU
 2. ACTION: SELLER_VIEW\nSELLER: <HARDIK/MANISH/ANUJ/RAKESH/AYUSH/UNKNOWN>
-3. ACTION: SELLER_LIST\nSELLER: <...>\nBUCKET: <not_active/stock/all/sold/unverified/pass_changed>
+3. ACTION: SELLER_LIST\nSELLER: <...>\nBUCKET: <stock/not_active/all/sold/unverified/pass_changed>
 4. ACTION: ADD_BULK\nBUCKET: <${allowedBuckets}>\nDAYS: <num or 0>\nITEMS:\n<user> | <pass> | <email or NONE> | <phone or NONE> | <SELLER> | <SUB_USER or NONE>
 5. ACTION: SELL_ID\nIDS: <comma IDs>\nDAYS: <num or 0>
 6. ACTION: SET_BUCKET\nIDS: <comma IDs>\nBUCKET: <${allowedBuckets}>
@@ -1942,9 +1992,9 @@ function parseTextBrainOutput(rawText) {
   }
   if (/ACTION:\s*SELLERS_MENU/i.test(clean)) return { action: "SELLERS_MENU" };
   if (/ACTION:\s*SELLER_VIEW/i.test(clean)) return { action: "SELLER_VIEW", seller: normalizeSeller(clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim()) };
-  if (/ACTION:\s*SELLER_LIST/i.test(clean)) return { action: "SELLER_LIST", seller: normalizeSeller(clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim()), bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "not_active" };
+  if (/ACTION:\s*SELLER_LIST/i.test(clean)) return { action: "SELLER_LIST", seller: normalizeSeller(clean.match(/SELLER:\s*([^\n]+)/i)?.[1]?.trim()), bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "stock" };
   if (/ACTION:\s*ADD_BULK/i.test(clean)) {
-    const bucket = clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "not_active";
+    const bucket = clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "stock";
     const days = Number(clean.match(/DAYS:\s*(\d+)/i)?.[1]) || 0;
     const items = [];
     for (const rawLine of (clean.split(/ITEMS:/i)[1] || "").split("\n")) {
@@ -1969,7 +2019,7 @@ function parseTextBrainOutput(rawText) {
   }
   if (/ACTION:\s*SET_BUCKET/i.test(clean)) {
     const ids = (clean.match(/IDS?:\s*([^\n]+)/i)?.[1] || "").match(/\d+/g)?.map(Number) || [];
-    if (ids.length) return { action: "SET_BUCKET", ids, bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "not_active" };
+    if (ids.length) return { action: "SET_BUCKET", ids, bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "stock" };
   }
   if (/ACTION:\s*SET_SELLER/i.test(clean)) {
     const ids = (clean.match(/IDS?:\s*([^\n]+)/i)?.[1] || "").match(/\d+/g)?.map(Number) || [];
@@ -1980,7 +2030,7 @@ function parseTextBrainOutput(rawText) {
     const query = clean.match(/QUERY:\s*([^\n]+)/i)?.[1]?.trim();
     if (query) return { action: "SEARCH_ID", query };
   }
-  if (/ACTION:\s*LIST_IDS/i.test(clean)) return { action: "LIST_IDS", bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "not_active" };
+  if (/ACTION:\s*LIST_IDS/i.test(clean)) return { action: "LIST_IDS", bucket: clean.match(/BUCKET:\s*(\w+)/i)?.[1]?.toLowerCase() || "stock" };
   if (/ACTION:\s*DELETE_ID/i.test(clean)) {
     const ids = (clean.match(/IDS?:\s*([^\n]+)/i)?.[1] || "").match(/\d+/g)?.map(Number) || [];
     if (ids.length) return { action: "DELETE_ID", ids };
@@ -2013,34 +2063,23 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
     case "SELLER_VIEW": return sendSellerHub(intent.seller, chatId, isAdmin, env);
     case "SELLER_LIST": return sendSellerBucketList(intent.seller, intent.bucket || "all", 0, chatId, isAdmin, env);
 
-    case "ADD_BULK": {
-      const { saved, duplicates, sellerCount } = await saveBulkItemsToDb(intent.items, Number(intent.soldDays) || 0, fromId, isAdmin, roles, env, bgTasks);
-      if (duplicates.length > 0) {
-        const dLines = duplicates.slice(0, 15).map((d) => {
-          if (!d.existing) return `• <code>${escapeHtml(d.username)}</code> (duplicate in message)`;
-          if (!isAdmin && isAdminPrivate(d.existing)) return `• <code>${escapeHtml(d.existing.username)}</code> (reserved)`;
-          return `• <b>#${d.existing.id}</b> <code>${escapeHtml(d.existing.username)}</code> (${displayBucket(resolveBucket(d.existing))})`;
-        });
-        await sendTelegram(chatId, `⚠️ <b>${duplicates.length} Duplicate(s) Skipped:</b>\n${dLines.join("\n")}`, env);
+    case "CHECK_DUPS": {
+      const privacyWhere = isAdmin ? "" : "WHERE category NOT IN ('my_personal', 'personal')";
+      const { results } = await env.DB.prepare(`SELECT id, username, supplier, status, category, shared_with FROM accounts ${privacyWhere} ORDER BY id ASC`).all();
+      const map = new Map();
+      for (const r of (results || [])) {
+        const k = r.username.trim().toLowerCase();
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push(r);
       }
-      if (!saved.length) return;
-
-      await saveUndoState(fromId, { type: "delete_ids", ids: saved.map((s) => s.id), desc: `Removed ${saved.length} newly added Id(s).` }, env);
-
-      const sellerSummary = Object.entries(sellerCount).map(([k, v]) => `${displaySeller(k)} (${v})`).join(" | ");
-      const sLabel = displaySeller(intent.fromSellerAdd || saved[0].supplier);
-      const header = `✅ <b>Added ${saved.length} Id(s) to ${escapeHtml(sLabel)} (⏳ Not Active)</b>\n<i>Raw message erased automatically.</i>\n━━━━━━━━━━━━━━━━━━\n\n`;
-      const firstId = saved[0].id, lastId = saved[saved.length - 1].id;
-      const idArg = firstId === lastId ? String(firstId) : `${firstId}-${lastId}`;
-      const copyRow = await makeSmartCopyRow(saved, saved.map((s) => s.password), env);
-      const buttons = [
-        ...buildIdCardButtons(idArg, isAdmin, true, copyRow),
-        ...(intent.fromSellerAdd ? [[{ text: `➕ Add More (${displaySeller(intent.fromSellerAdd)})`, callback_data: `sadd:${intent.fromSellerAdd}` }, { text: `🏷️ ${displaySeller(intent.fromSellerAdd)}`, callback_data: `sview:${intent.fromSellerAdd}` }]] : []),
-      ];
-
-      await sendChunkedCards(chatId, header, saved.map((s) => formatIdCard(s, s.password, now, isAdmin)), buttons, env, FX_CONFETTI);
-      if (userText) queueHistorySave(fromId, userText, `[Saved ${saved.length} Ids | ${sellerSummary}]`, env, bgTasks);
-      return;
+      const dups = [...map.entries()].filter(([, arr]) => arr.length > 1);
+      if (!dups.length) return sendTelegram(chatId, "✅ <b>Zero Duplicates Found!</b> Every username is unique.", env, [footerRow(false)]);
+      const lines = [`⚠️ <b>${dups.length} Duplicate Username(s) Found:</b>\n`];
+      for (const [, arr] of dups.slice(0, 20)) {
+        lines.push(`• <code>${escapeHtml(arr[0].username)}</code> → ${arr.map((r) => `#${r.id} (${displaySeller(r.supplier)}, ${displayBucket(resolveBucket(r))})`).join(" | ")}`);
+      }
+      lines.push(`\n<i>Delete extra copy using: <code>del #ID</code></i>`);
+      return sendTelegram(chatId, lines.join("\n").slice(0, 4000), env, [footerRow(false)]);
     }
 
     case "SELL_ID": {
@@ -2050,7 +2089,7 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
     }
 
     case "SET_BUCKET": {
-      const bucket = intent.bucket || "not_active";
+      const bucket = intent.bucket || "stock";
       if (!isAdmin && (bucket === "my_personal" || bucket === "partner_personal" || bucket === "personal")) return sendTelegram(chatId, "⛔ Only Admin can manage Personal lists.", env);
       await applyBucketChange(intent.ids || [], bucket, chatId, null, fromId, isAdmin, roles, env, bgTasks);
       if (userText) queueHistorySave(fromId, userText, `[Moved Ids #${(intent.ids || []).join(",#")} to ${bucket}]`, env, bgTasks);
@@ -2070,8 +2109,8 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       if (!q) return sendTelegram(chatId, "❌ Please enter a Username, M-No, or Mail.", env);
       const privacySql = isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')";
       const res = /^\d{4,6}$/.test(q)
-        ? await env.DB.prepare(`SELECT * FROM accounts WHERE (phone LIKE ? OR LOWER(username) LIKE ?)${privacySql} ORDER BY id DESC LIMIT 20`).bind(`${q}%`, `%${q.toLowerCase()}%`).all()
-        : await env.DB.prepare(`SELECT * FROM accounts WHERE (phone LIKE ? OR LOWER(email) LIKE ? OR LOWER(username) LIKE ? OR LOWER(COALESCE(sub_user,'')) LIKE ?)${privacySql} ORDER BY id DESC LIMIT 20`).bind(`%${q}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`).all();
+        ? await env.DB.prepare(`SELECT * FROM accounts WHERE (phone LIKE ? OR LOWER(TRIM(username)) LIKE ?)${privacySql} ORDER BY id DESC LIMIT 20`).bind(`${q}%`, `%${q.toLowerCase()}%`).all()
+        : await env.DB.prepare(`SELECT * FROM accounts WHERE (phone LIKE ? OR LOWER(TRIM(email)) LIKE ? OR LOWER(TRIM(username)) LIKE ? OR LOWER(COALESCE(sub_user,'')) LIKE ?)${privacySql} ORDER BY id DESC LIMIT 20`).bind(`%${q}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`, `%${q.toLowerCase()}%`).all();
 
       const results = res.results || [];
       if (!results.length) return sendTelegram(chatId, `📭 No Ids found matching <code>${escapeHtml(q)}</code>.`, env, [footerRow(false)]);
@@ -2106,7 +2145,7 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       return;
     }
 
-    case "LIST_IDS": return sendBucketList(intent.bucket || "not_active", 0, chatId, isAdmin, env);
+    case "LIST_IDS": return sendBucketList(intent.bucket || "stock", 0, chatId, isAdmin, env);
 
     case "DELETE_ID": {
       recentIdsRam = null;
@@ -2696,6 +2735,7 @@ function registerCommands(env) {
         { command: "stock", description: "🟢 Stock Ids" },
         { command: "solds", description: "🤝 Solds Ids" },
         { command: "unverified", description: "❌ Unverified Ids" },
+        { command: "dups", description: "⚠️ Check Duplicates" },
         { command: "number", description: "📱 Number Track" },
         { command: "gmail", description: "📧 Gmail Track" },
         { command: "undo", description: "↩️ Undo Last Action" },
@@ -2746,7 +2786,7 @@ function queueHistorySave(userId, userMsg, botReply, env, bgTasks) {
 
 async function findAccount(id, username, env) {
   if (id) return env.DB.prepare("SELECT * FROM accounts WHERE id = ?").bind(id).first();
-  if (username) return env.DB.prepare("SELECT * FROM accounts WHERE LOWER(username) = ? ORDER BY id DESC LIMIT 1").bind(username.toLowerCase().trim()).first();
+  if (username) return env.DB.prepare("SELECT * FROM accounts WHERE LOWER(TRIM(username)) = ? ORDER BY id DESC LIMIT 1").bind(username.toLowerCase().trim()).first();
   return null;
 }
 
