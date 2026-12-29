@@ -10,8 +10,8 @@ let migrated = false;
 let commandsSet = false;
 let resetInProgress = false;
 
-const NAMED_SELLERS = ["HARDIK", "MANISH", "ANUJ", "RAKESH"];
-const SELLERS_LIST = ["HARDIK", "MANISH", "ANUJ", "RAKESH", "UNKNOWN"];
+const NAMED_SELLERS = ["HARDIK", "AYUSH", "MANISH", "ANUJ", "RAKESH"];
+const SELLERS_LIST = ["HARDIK", "AYUSH", "MANISH", "ANUJ", "RAKESH", "UNKNOWN"];
 
 // Telegram Free Animated Message Effects (1-on-1 chats)
 const FX_FIRE = "5104841245755180586";
@@ -92,6 +92,7 @@ function getRoles(env) {
   const list = String(env.ALLOWED_USER_ID || "").split(",").map((s) => s.trim()).filter(Boolean);
   const sellerMap = {};
   if (env.HARDIK_TG_ID) sellerMap[String(env.HARDIK_TG_ID).trim()] = "HARDIK";
+  if (env.AYUSH_TG_ID) sellerMap[String(env.AYUSH_TG_ID).trim()] = "AYUSH";
   if (env.MANISH_TG_ID) sellerMap[String(env.MANISH_TG_ID).trim()] = "MANISH";
   if (env.ANUJ_TG_ID) sellerMap[String(env.ANUJ_TG_ID).trim()] = "ANUJ";
   if (env.RAKESH_TG_ID) sellerMap[String(env.RAKESH_TG_ID).trim()] = "RAKESH";
@@ -127,7 +128,7 @@ async function ensureSchema(env) {
   ]);
 
   await env.DB.prepare(
-    "UPDATE accounts SET supplier = 'UNKNOWN' WHERE supplier IS NULL OR TRIM(supplier) = '' OR UPPER(supplier) NOT IN ('HARDIK', 'MANISH', 'ANUJ', 'RAKESH', 'UNKNOWN')"
+    "UPDATE accounts SET supplier = 'UNKNOWN' WHERE supplier IS NULL OR TRIM(supplier) = '' OR UPPER(supplier) NOT IN ('HARDIK', 'AYUSH', 'MANISH', 'ANUJ', 'RAKESH', 'UNKNOWN')"
   ).run().catch(() => {});
 
   const migFlag = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = 'mig_not_active_v1'").first().catch(() => null);
@@ -884,9 +885,10 @@ async function handleCallback(cb, env, roles) {
       const idArg = parts[1];
       await answerCallback(cb.id, "Select Seller", env);
       await editTelegramMarkup(chatId, msgId, [
-        [{ text: "HARDIK", callback_data: `sset:HARDIK:${idArg}` }, { text: "MANISH", callback_data: `sset:MANISH:${idArg}` }],
-        [{ text: "ANUJ", callback_data: `sset:ANUJ:${idArg}` }, { text: "RAKESH", callback_data: `sset:RAKESH:${idArg}` }],
-        [{ text: "❓ UNKNOWN", callback_data: `sset:UNKNOWN:${idArg}` }, { text: "📂 Sellers Menu", callback_data: "sellers:menu" }],
+        [{ text: "HARDIK", callback_data: `sset:HARDIK:${idArg}` }, { text: "AYUSH", callback_data: `sset:AYUSH:${idArg}` }],
+        [{ text: "MANISH", callback_data: `sset:MANISH:${idArg}` }, { text: "ANUJ", callback_data: `sset:ANUJ:${idArg}` }],
+        [{ text: "RAKESH", callback_data: `sset:RAKESH:${idArg}` }, { text: "❓ UNKNOWN", callback_data: `sset:UNKNOWN:${idArg}` }],
+        [{ text: "📂 Sellers Menu", callback_data: "sellers:menu" }],
         [{ text: "⬅️ Back", callback_data: `backcard:${idArg}` }],
       ], env);
       break;
@@ -1540,7 +1542,7 @@ async function askSmartBrain(userMessage, fromId, isAdmin, env) {
   const systemPrompt = `You are Jarviis, an ultra-intelligent AI companion & ID Manager.
 ACTIVE PERSONA / TONE SETTING: ${userTone}
 
-Sellers: HARDIK, MANISH, ANUJ, RAKESH, UNKNOWN.
+Sellers: HARDIK, AYUSH, MANISH, ANUJ, RAKESH, UNKNOWN.
 Default bucket for new IDs is "not_active" (unless user explicitly says stock/sold/personal/unverified).
 "BY HARDIK/SEETARAM" => SELLER=HARDIK, SUB_USER=SEETARAM. Otherwise UNKNOWN.
 
@@ -1549,7 +1551,7 @@ ${dbSnapshot}
 
 Reply using ONE exact plain-text format (NO ** bold around keys):
 1. ACTION: SELLERS_MENU
-2. ACTION: SELLER_VIEW\nSELLER: <HARDIK/MANISH/ANUJ/RAKESH/UNKNOWN>
+2. ACTION: SELLER_VIEW\nSELLER: <HARDIK/AYUSH/MANISH/ANUJ/RAKESH/UNKNOWN>
 3. ACTION: SELLER_LIST\nSELLER: <...>\nBUCKET: <not_active/stock/all/sold/unverified>
 4. ACTION: ADD_BULK\nBUCKET: <${allowedBuckets}>\nDAYS: <num or 0>\nITEMS:\n<user> | <pass> | <email or NONE> | <phone or NONE> | <SELLER> | <SUB_USER or NONE>
 5. ACTION: SELL_ID\nIDS: <comma IDs>\nDAYS: <num or 0>
@@ -1807,8 +1809,9 @@ async function buildSellersMenu(env, isAdmin) {
       `<i>Select a seller:</i>`,
     ].join("\n"),
     buttons: [
-      [{ text: `HARDIK (${counts.HARDIK.total})`, callback_data: "sview:HARDIK" }, { text: `MANISH (${counts.MANISH.total})`, callback_data: "sview:MANISH" }],
-      [{ text: `ANUJ (${counts.ANUJ.total})`, callback_data: "sview:ANUJ" }, { text: `RAKESH (${counts.RAKESH.total})`, callback_data: "sview:RAKESH" }],
+      [{ text: `HARDIK (${counts.HARDIK.total})`, callback_data: "sview:HARDIK" }, { text: `AYUSH (${counts.AYUSH.total})`, callback_data: "sview:AYUSH" }],
+      [{ text: `MANISH (${counts.MANISH.total})`, callback_data: "sview:MANISH" }, { text: `ANUJ (${counts.ANUJ.total})`, callback_data: "sview:ANUJ" }],
+      [{ text: `RAKESH (${counts.RAKESH.total})`, callback_data: "sview:RAKESH" }],
       [{ text: `❓ UNKNOWN (${counts.UNKNOWN.total})`, callback_data: "sview:UNKNOWN" }],
       footerRow(false),
     ],
