@@ -51,6 +51,45 @@ function displaySeller(s) {
   return norm.charAt(0).toUpperCase() + norm.slice(1).toLowerCase();
 }
 
+// ===================== BULK COPY HELPERS =====================
+function buildBulkCopyStrings(rows, passes) {
+  const upList = [];
+  const fullList = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const p = passes[i];
+    upList.push(`${r.username}\n${p}`);
+    const fParts = [r.username, p];
+    if (r.email) fParts.push(r.email);
+    if (r.phone) fParts.push(r.phone);
+    fullList.push(fParts.join("\n"));
+  }
+  return { upText: upList.join("\n\n"), fullText: fullList.join("\n\n") };
+}
+
+async function makeSmartCopyRow(rows, passes, env, fixedCbUp = null, fixedCbFl = null) {
+  if (!rows?.length) return null;
+  const { upText, fullText } = buildBulkCopyStrings(rows, passes);
+  const needToken = (upText.length > 256 && !fixedCbUp) || (fullText.length > 256 && !fixedCbFl);
+  let tok = "";
+  if (needToken) {
+    tok = Math.random().toString(36).slice(2, 8);
+    await env.DB.prepare("INSERT OR REPLACE INTO bot_meta (k, v) VALUES (?, ?)")
+      .bind(`cpk_${tok}`, JSON.stringify({ up: upText, fl: fullText }))
+      .run();
+  }
+
+  const btn1 = upText.length >= 1 && upText.length <= 256
+    ? { text: "📋 Copy User/Pass", copy_text: { text: upText } }
+    : { text: "📋 Copy User/Pass", callback_data: fixedCbUp || `cpk:up:${tok}` };
+
+  const btn2 = fullText.length >= 1 && fullText.length <= 256
+    ? { text: "📧 Copy With Mail", copy_text: { text: fullText } }
+    : { text: "📧 Copy With Mail", callback_data: fixedCbFl || `cpk:fl:${tok}` };
+
+  return [btn1, btn2];
+}
+
 // ===================== OTP SMART ROUTER (ADMIN + SELLER) =====================
 async function handleIncomingOtp(request, env) {
   try {
@@ -620,11 +659,13 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
         .run();
 
       const card = formatSellerQuotaCard(row, candPass);
+      const copyRow = await makeSmartCopyRow([row], [candPass], env);
       return sendTelegram(
         chatId,
         `🔐 <b>Update Status For #${row.id}</b>\n\n${card}\n\n<i>Tap below after verification:</i>`,
         env,
         [
+          ...(copyRow ? [copyRow] : []),
           [{ text: "🟢 Stock", callback_data: `qset:stock:${row.id}` }, { text: "❌ Unverified", callback_data: `qset:unverified:${row.id}` }],
           [{ text: "🔐 Pass Changed", callback_data: `qset:pass_changed:${row.id}` }, { text: "🏠 Menu", callback_data: "qmenu:main" }],
         ]
@@ -646,23 +687,26 @@ async function handleSellerScopedMessage(text, sellerName, chatId, userMsgId, en
   if (!rows.length) return sendTelegram(chatId, `📭 No Ids found in your quota for <code>${escapeHtml(q)}</code>.`, env, [[{ text: "🏠 Menu", callback_data: "qmenu:main" }]]);
 
   const passes = await Promise.all(rows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+  const copyRow = await makeSmartCopyRow(rows, passes, env);
+
   if (rows.length === 1) {
     const r = rows[0];
     const btns = resolveBucket(r) === "sold"
-      ? [[{ text: "🧹 Clear", callback_data: "qclear:all" }, { text: "🏠 Menu", callback_data: "qmenu:main" }]]
+      ? [copyRow, [{ text: "🧹 Clear", callback_data: "qclear:all" }, { text: "🏠 Menu", callback_data: "qmenu:main" }]]
       : [
+          copyRow,
           [{ text: "🟢 Stock", callback_data: `qset:stock:${r.id}` }, { text: "❌ Unverified", callback_data: `qset:unverified:${r.id}` }],
           [{ text: "🔐 Pass Changed", callback_data: `qset:pass_changed:${r.id}` }, { text: "🏠 Menu", callback_data: "qmenu:main" }],
           [{ text: "🧹 Clear Chat", callback_data: "qclear:all" }],
         ];
-    return sendTelegram(chatId, formatSellerQuotaCard(r, passes[0]), env, btns);
+    return sendTelegram(chatId, formatSellerQuotaCard(r, passes[0]), env, btns.filter(Boolean));
   }
 
   await sendChunkedCards(
     chatId,
     `🔍 <b>${sTitle} Search (${rows.length})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
     rows.map((r, i) => formatSellerQuotaCard(r, passes[i])),
-    [[{ text: "🧹 Clear Chat", callback_data: "qclear:all" }, { text: "🏠 Menu", callback_data: "qmenu:main" }]],
+    [copyRow, [{ text: "🧹 Clear Chat", callback_data: "qclear:all" }, { text: "🏠 Menu", callback_data: "qmenu:main" }]].filter(Boolean),
     env
   );
 }
@@ -718,11 +762,12 @@ async function applySellerStatusUpdate(sellerName, targetBucket, id, chatId, msg
     const alertTitle = targetBucket === "pass_changed"
       ? `🔐 <b>Seller Pass Changed!</b>\n<b>${sTitle}</b> moved Id #${updated.id} to <b>Pass Changed</b>:`
       : `🟢 <b>Seller Stock Update!</b>\n<b>${sTitle}</b> verified &amp; moved Id #${updated.id} to <b>Stock</b>:`;
+    const copyRow = await makeSmartCopyRow([updated], [plainPass], env);
     await sendTelegram(
       roles.adminId,
       `${alertTitle}\n\n${adminCard}`,
       env,
-      buildIdCardButtons(String(updated.id), true, false),
+      buildIdCardButtons(String(updated.id), true, false, copyRow),
       targetBucket === "stock" ? FX_CONFETTI : FX_THUMBS
     );
   }
@@ -764,23 +809,33 @@ async function sendSellerQuotaMenu(sellerName, chatId, env, prefix = "", effectI
   ], effectId || (prefix ? FX_CONFETTI : null));
 }
 
+function getSellerQuotaSql(mode) {
+  if (mode === "not_active") {
+    return {
+      filterSql: " AND (category = 'not_active' OR status = 'not_active') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('sold', 'unverified', 'pass_changed') AND shared_with IS NULL",
+      label: "⏳ Not Active",
+    };
+  }
+  if (mode === "stock") {
+    return {
+      filterSql: " AND status NOT IN ('unverified', 'not_active', 'pass_changed') AND category NOT IN ('unverified', 'not_active', 'pass_changed')",
+      label: "🟢 Stock",
+    };
+  }
+  if (mode === "unverified") {
+    return { filterSql: " AND (status = 'unverified' OR category = 'unverified')", label: "❌ Unverified" };
+  }
+  if (mode === "pass_changed") {
+    return { filterSql: " AND (status = 'pass_changed' OR category = 'pass_changed')", label: "🔐 Pass Changed" };
+  }
+  return { filterSql: "", label: "📋 All List" };
+}
+
 async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
   const sTitle = displaySeller(sellerName);
   const limit = 10;
-  let filterSql = "", title = `📋 ${sTitle} — All List`;
-  if (mode === "not_active") {
-    filterSql = " AND (category = 'not_active' OR status = 'not_active') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('sold', 'unverified', 'pass_changed') AND shared_with IS NULL";
-    title = `⏳ ${sTitle} — Not Active`;
-  } else if (mode === "stock") {
-    filterSql = " AND status NOT IN ('unverified', 'not_active', 'pass_changed') AND category NOT IN ('unverified', 'not_active', 'pass_changed')";
-    title = `🟢 ${sTitle} — Stock`;
-  } else if (mode === "unverified") {
-    filterSql = " AND (status = 'unverified' OR category = 'unverified')";
-    title = `❌ ${sTitle} — Unverified`;
-  } else if (mode === "pass_changed") {
-    filterSql = " AND (status = 'pass_changed' OR category = 'pass_changed')";
-    title = `🔐 ${sTitle} — Pass Changed`;
-  }
+  const { filterSql, label } = getSellerQuotaSql(mode);
+  const title = `${label} — ${sTitle}`;
 
   const [countRes, rowsRes] = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) as c FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal')${filterSql}`).bind(sellerName),
@@ -792,6 +847,8 @@ async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
   if (!results.length) return sendTelegram(chatId, `<b>${title}</b>\n━━━━━━━━━━━━━━━━━━\n📭 No Ids in this list.`, env, [[{ text: "🏠 Menu", callback_data: "qmenu:main" }]]);
 
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+  const copyRow = await makeSmartCopyRow(results, passes, env, `cpq:up:${mode}:${offset}`, `cpq:fl:${mode}:${offset}`);
+
   const navRow = [];
   if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `qlist:${mode}:${Math.max(0, offset - limit)}` });
   if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `qlist:${mode}:${offset + limit}` });
@@ -801,7 +858,7 @@ async function sendSellerQuotaList(sellerName, mode, offset, chatId, env) {
     chatId,
     `<b>${title} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
     results.map((r, i) => formatSellerQuotaCard(r, passes[i])),
-    [navRow, [{ text: "🧹 Clear Chat", callback_data: "qclear:all" }]],
+    [copyRow, navRow, [{ text: "🧹 Clear Chat", callback_data: "qclear:all" }]].filter(Boolean),
     env
   );
 }
@@ -887,7 +944,7 @@ async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, is
 
     const destLabel = mode === "auto"
       ? "Not Active (Auto-Sorted)"
-      : mode.split("_").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") + (soldDays > 0 ? ` (${soldDays}d)` : "");
+      : displayBucket(mode) + (soldDays > 0 ? ` (${soldDays}d)` : "");
 
     lines.push(`✅ <b>${saved.length} Id${saved.length > 1 ? "s" : ""} Saved → ${escapeHtml(destLabel)}!</b>`);
     lines.push(`<i>Raw message above erased automatically.</i>`);
@@ -908,8 +965,12 @@ async function commitPendingBatch(fromId, chatId, menuMsgId, tok, mode, days, is
     }
   }
 
-  const sellerNames = Object.keys(sellerCount);
   const jumpBtns = [];
+  if (saved.length > 0) {
+    const copyRow = await makeSmartCopyRow(saved, saved.map((s) => s.password), env);
+    if (copyRow) jumpBtns.push(copyRow);
+  }
+  const sellerNames = Object.keys(sellerCount);
   for (let i = 0; i < sellerNames.length; i += 2) {
     const s1 = sellerNames[i];
     const row = [{ text: `${s1 === "UNKNOWN" ? "❓" : "🏷️"} ${displaySeller(s1)} (${sellerCount[s1]})`, callback_data: `sview:${s1}` }];
@@ -951,6 +1012,28 @@ async function handleCallback(cb, env, roles) {
     } else if (cmd === "qclear") {
       await answerCallback(cb.id, "Clearing...", env);
       await executeSellerClearChat(chatId, msgId, sellerScope, env);
+    } else if (cmd === "cpq") {
+      await answerCallback(cb.id, "Ready to copy!", env);
+      const { filterSql } = getSellerQuotaSql(parts[2] || "all");
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM accounts WHERE UPPER(supplier) = ? AND category NOT IN ('my_personal', 'personal')${filterSql} ORDER BY id DESC LIMIT 10 OFFSET ?`
+      ).bind(sellerScope, Number(parts[3]) || 0).all();
+      if (results?.length) {
+        const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+        const { upText, fullText } = buildBulkCopyStrings(results, passes);
+        const txt = parts[1] === "up" ? upText : fullText;
+        const lbl = parts[1] === "up" ? "📋 Tap To Copy All User/Pass:" : "📧 Tap To Copy All With Mail:";
+        await sendTelegram(chatId, `${lbl}\n<code>${escapeHtml(txt.slice(0, 3900))}</code>`, env, [[{ text: "🧹 Clear Chat", callback_data: "qclear:all" }, { text: "🏠 Menu", callback_data: "qmenu:main" }]]);
+      }
+    } else if (cmd === "cpk") {
+      await answerCallback(cb.id, "Ready to copy!", env);
+      const m = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = ?").bind(`cpk_${parts[2]}`).first();
+      if (m?.v) {
+        const parsed = JSON.parse(m.v);
+        const txt = parts[1] === "up" ? parsed.up : parsed.fl;
+        const lbl = parts[1] === "up" ? "📋 Tap To Copy User/Pass:" : "📧 Tap To Copy With Mail:";
+        await sendTelegram(chatId, `${lbl}\n<code>${escapeHtml(txt.slice(0, 3900))}</code>`, env, [[{ text: "🧹 Clear Chat", callback_data: "qclear:all" }, { text: "🏠 Menu", callback_data: "qmenu:main" }]]);
+      }
     } else {
       await answerCallback(cb.id, "⛔ Read-only quota access.", env, true);
     }
@@ -961,6 +1044,51 @@ async function handleCallback(cb, env, roles) {
   const bgTasks = [];
 
   switch (cmd) {
+    case "cp": {
+      await answerCallback(cb.id, "Ready to copy!", env);
+      const { where } = getBucketSql(parts[2] || "stock", isAdmin);
+      const { results } = await env.DB.prepare(`SELECT * FROM accounts WHERE ${where} ORDER BY id DESC LIMIT 10 OFFSET ?`)
+        .bind(Number(parts[3]) || 0).all();
+      if (results?.length) {
+        const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+        const { upText, fullText } = buildBulkCopyStrings(results, passes);
+        const txt = parts[1] === "up" ? upText : fullText;
+        const lbl = parts[1] === "up" ? "📋 Tap To Copy All User/Pass:" : "📧 Tap To Copy All With Mail:";
+        await sendTelegram(chatId, `${lbl}\n<code>${escapeHtml(txt.slice(0, 3900))}</code>`, env, [footerRow(false)]);
+      }
+      break;
+    }
+
+    case "cps": {
+      await answerCallback(cb.id, "Ready to copy!", env);
+      const seller = normalizeSeller(parts[2]);
+      const privacySql = isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')";
+      const { filterSql } = getSellerBucketSql(parts[3] || "all");
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM accounts WHERE UPPER(supplier) = ?${privacySql}${filterSql} ORDER BY id DESC LIMIT 10 OFFSET ?`
+      ).bind(seller, Number(parts[4]) || 0).all();
+      if (results?.length) {
+        const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+        const { upText, fullText } = buildBulkCopyStrings(results, passes);
+        const txt = parts[1] === "up" ? upText : fullText;
+        const lbl = parts[1] === "up" ? "📋 Tap To Copy All User/Pass:" : "📧 Tap To Copy All With Mail:";
+        await sendTelegram(chatId, `${lbl}\n<code>${escapeHtml(txt.slice(0, 3900))}</code>`, env, [footerRow(false)]);
+      }
+      break;
+    }
+
+    case "cpk": {
+      await answerCallback(cb.id, "Ready to copy!", env);
+      const m = await env.DB.prepare("SELECT v FROM bot_meta WHERE k = ?").bind(`cpk_${parts[2]}`).first();
+      if (m?.v) {
+        const parsed = JSON.parse(m.v);
+        const txt = parts[1] === "up" ? parsed.up : parsed.fl;
+        const lbl = parts[1] === "up" ? "📋 Tap To Copy User/Pass:" : "📧 Tap To Copy With Mail:";
+        await sendTelegram(chatId, `${lbl}\n<code>${escapeHtml(txt.slice(0, 3900))}</code>`, env, [footerRow(false)]);
+      }
+      break;
+    }
+
     case "chat": {
       if (parts[1] === "clear") { await answerCallback(cb.id, "Clearing...", env); await executeClearChat(chatId, msgId, isAdmin, env); }
       break;
@@ -1168,7 +1296,10 @@ async function handleCallback(cb, env, roles) {
 
     case "backcard": {
       await answerCallback(cb.id, "Back", env);
-      await editTelegramMarkup(chatId, msgId, buildIdCardButtons(parts[1], isAdmin, false), env);
+      const rows = (await Promise.all(parseIdRange(parts[1]).map((id) => findAccount(id, null, env)))).filter(Boolean);
+      const passes = await Promise.all(rows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+      const copyRow = await makeSmartCopyRow(rows, passes, env);
+      await editTelegramMarkup(chatId, msgId, buildIdCardButtons(parts[1], isAdmin, false, copyRow), env);
       break;
     }
 
@@ -1274,11 +1405,12 @@ async function saveBulkItemsToDb(items, days, fromId, isAdmin, roles, env, bgTas
       bgTasks.push(sendTelegram(roles.adminId, `🤝 <b>Partner Sold Alert! (${soldByPartner.length})</b>\n${listTxt}`, env, null, FX_FIRE));
     }
     if (addedToPartnerPers.length > 0 && roles.partnerId) {
+      const pCopyRow = await makeSmartCopyRow(addedToPartnerPers, addedToPartnerPers.map((s) => s.password), env);
       await sendChunkedCards(
         roles.partnerId,
         `👤 <b>Personal List Updated!</b>\nAdmin added ${addedToPartnerPers.length} Id(s) to your Personal list:\n\n`,
         addedToPartnerPers.map((s) => formatIdCard(s, s.password, now, false)),
-        [footerRow(false)],
+        [pCopyRow, footerRow(false)].filter(Boolean),
         env,
         FX_CONFETTI
       );
@@ -1868,8 +2000,9 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       const header = `✅ <b>Added ${saved.length} Id(s) to ${escapeHtml(sLabel)} (⏳ Not Active)</b>\n<i>Raw message erased automatically.</i>\n━━━━━━━━━━━━━━━━━━\n\n`;
       const firstId = saved[0].id, lastId = saved[saved.length - 1].id;
       const idArg = firstId === lastId ? String(firstId) : `${firstId}-${lastId}`;
+      const copyRow = await makeSmartCopyRow(saved, saved.map((s) => s.password), env);
       const buttons = [
-        ...buildIdCardButtons(idArg, isAdmin, true),
+        ...buildIdCardButtons(idArg, isAdmin, true, copyRow),
         ...(intent.fromSellerAdd ? [[{ text: `➕ Add More (${displaySeller(intent.fromSellerAdd)})`, callback_data: `sadd:${intent.fromSellerAdd}` }, { text: `🏷️ ${displaySeller(intent.fromSellerAdd)}`, callback_data: `sview:${intent.fromSellerAdd}` }]] : []),
       ];
 
@@ -1907,9 +2040,19 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
 
       const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
       if (results.length <= 3) {
-        for (let i = 0; i < results.length; i++) await sendTelegram(chatId, formatIdCard(results[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(results[i].id), isAdmin, false));
+        for (let i = 0; i < results.length; i++) {
+          const cRow = await makeSmartCopyRow([results[i]], [passes[i]], env);
+          await sendTelegram(chatId, formatIdCard(results[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(results[i].id), isAdmin, false, cRow));
+        }
       } else {
-        await sendChunkedCards(chatId, `🔍 <b>Search (${results.length}) — "${escapeHtml(q)}"</b>\n━━━━━━━━━━━━━━━━━━\n\n`, results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)), [footerRow(false)], env);
+        const cRow = await makeSmartCopyRow(results, passes, env);
+        await sendChunkedCards(
+          chatId,
+          `🔍 <b>Search (${results.length}) — "${escapeHtml(q)}"</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
+          results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)),
+          [cRow, footerRow(false)].filter(Boolean),
+          env
+        );
       }
       return;
     }
@@ -1918,7 +2061,10 @@ async function executeIntent(intent, chatId, fromId, isAdmin, roles, env, userTe
       const rows = (await Promise.all((intent.ids || []).map((id) => findAccount(id, null, env)))).filter((r) => r && (isAdmin || !isAdminPrivate(r)));
       if (!rows.length) return sendTelegram(chatId, "❌ Id not found.", env, [footerRow(false)]);
       const passes = await Promise.all(rows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-      for (let i = 0; i < rows.length; i++) await sendTelegram(chatId, formatIdCard(rows[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(rows[i].id), isAdmin, false));
+      for (let i = 0; i < rows.length; i++) {
+        const cRow = await makeSmartCopyRow([rows[i]], [passes[i]], env);
+        await sendTelegram(chatId, formatIdCard(rows[i], passes[i], now, isAdmin), env, buildIdCardButtons(String(rows[i].id), isAdmin, false, cRow));
+      }
       return;
     }
 
@@ -2017,29 +2163,42 @@ async function sendSellerHub(sellerName, chatId, isAdmin, env) {
   ]);
 }
 
+function getSellerBucketSql(bucket) {
+  if (bucket === "not_active") {
+    return {
+      filterSql: " AND (category = 'not_active' OR status = 'not_active') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'pass_changed') AND shared_with IS NULL",
+      label: "⏳ Not Active",
+    };
+  }
+  if (bucket === "stock") {
+    return {
+      filterSql: " AND status NOT IN ('unverified', 'not_active', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'not_active', 'pass_changed') AND shared_with IS NULL",
+      label: "🟢 Stock",
+    };
+  }
+  if (bucket === "sold") {
+    return {
+      filterSql: " AND (category = 'sold' OR shared_with IS NOT NULL) AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')",
+      label: "🤝 Solds",
+    };
+  }
+  if (bucket === "unverified") {
+    return { filterSql: " AND (status = 'unverified' OR category = 'unverified')", label: "❌ Unverified" };
+  }
+  if (bucket === "pass_changed") {
+    return { filterSql: " AND (status = 'pass_changed' OR category = 'pass_changed')", label: "🔐 Pass Changed" };
+  }
+  return { filterSql: "", label: "All" };
+}
+
 async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin, env) {
   const seller = normalizeSeller(sellerName);
   const sTitle = displaySeller(seller);
   const now = Date.now(), limit = 10;
   const privacySql = isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')";
 
-  let filterSql = "", title = `🏷️ ${sTitle} — All`;
-  if (bucket === "not_active") {
-    filterSql = " AND (category = 'not_active' OR status = 'not_active') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'pass_changed') AND shared_with IS NULL";
-    title = `🏷️ ${sTitle} — ⏳ Not Active`;
-  } else if (bucket === "stock") {
-    filterSql = " AND status NOT IN ('unverified', 'not_active', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'not_active', 'pass_changed') AND shared_with IS NULL";
-    title = `🏷️ ${sTitle} — 🟢 Stock`;
-  } else if (bucket === "sold") {
-    filterSql = " AND (category = 'sold' OR shared_with IS NOT NULL) AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')";
-    title = `🏷️ ${sTitle} — 🤝 Solds`;
-  } else if (bucket === "unverified") {
-    filterSql = " AND (status = 'unverified' OR category = 'unverified')";
-    title = `🏷️ ${sTitle} — ❌ Unverified`;
-  } else if (bucket === "pass_changed") {
-    filterSql = " AND (status = 'pass_changed' OR category = 'pass_changed')";
-    title = `🏷️ ${sTitle} — 🔐 Pass Changed`;
-  }
+  const { filterSql, label } = getSellerBucketSql(bucket);
+  const title = `🏷️ ${sTitle} — ${label}`;
 
   const [countRes, rowsRes] = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) as c FROM accounts WHERE UPPER(supplier) = ?${privacySql}${filterSql}`).bind(seller),
@@ -2056,9 +2215,11 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
   }
 
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
+  const copyRow = await makeSmartCopyRow(results, passes, env, `cps:up:${seller}:${bucket}:${offset}`, `cps:fl:${seller}:${bucket}:${offset}`);
+
   if (results.length === 1 && offset === 0) {
     return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, [
-      ...buildIdCardButtons(String(results[0].id), isAdmin, false),
+      ...buildIdCardButtons(String(results[0].id), isAdmin, false, copyRow),
       [{ text: `⬅️ ${sTitle}`, callback_data: `sview:${seller}` }],
     ]);
   }
@@ -2072,7 +2233,7 @@ async function sendSellerBucketList(sellerName, bucket, offset, chatId, isAdmin,
     chatId,
     `<b>${escapeHtml(title)} (${total})</b>\n━━━━━━━━━━━━━━━━━━\n\n`,
     results.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)),
-    [navRow, footerRow(false)],
+    [copyRow, navRow, footerRow(false)].filter(Boolean),
     env
   );
 }
@@ -2091,7 +2252,8 @@ async function applySellerChange(ids, seller, chatId, msgId, fromId, isAdmin, en
   const updatedRows = (await Promise.all(rows.map((r) => findAccount(r.id, null, env)))).filter(Boolean);
   const passes = await Promise.all(updatedRows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   const idArg = updatedRows.length === 1 ? String(updatedRows[0].id) : `${updatedRows[0].id}-${updatedRows[updatedRows.length - 1].id}`;
-  const buttons = buildIdCardButtons(idArg, isAdmin, true);
+  const copyRow = await makeSmartCopyRow(updatedRows, passes, env);
+  const buttons = buildIdCardButtons(idArg, isAdmin, true, copyRow);
   const text = updatedRows.length > 10 ? `✅ <b>Moved ${updatedRows.length} Ids (#${idArg}) to ${escapeHtml(sTitle)}!</b>` : updatedRows.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n").slice(0, 4000);
 
   if (msgId) await editTelegramText(chatId, msgId, text, buttons, env);
@@ -2123,7 +2285,8 @@ async function applySellDays(ids, days, chatId, msgId, fromId, isAdmin, roles, e
   const updatedRows = (await Promise.all(unsoldRows.map((r) => findAccount(r.id, null, env)))).filter(Boolean);
   const passes = await Promise.all(updatedRows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   const idArg = updatedRows.length === 1 ? String(updatedRows[0].id) : `${updatedRows[0].id}-${updatedRows[updatedRows.length - 1].id}`;
-  const buttons = buildIdCardButtons(idArg, isAdmin, true);
+  const copyRow = await makeSmartCopyRow(updatedRows, passes, env);
+  const buttons = buildIdCardButtons(idArg, isAdmin, true, copyRow);
   const cardText = updatedRows.length > 10 ? `🤝 <b>Marked ${updatedRows.length} Ids (#${idArg}) as Sold (${days} Days)!</b>` : updatedRows.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n").slice(0, 4000);
 
   if (msgId) await editTelegramText(chatId, msgId, cardText, buttons, env);
@@ -2160,18 +2323,20 @@ async function applyBucketChange(ids, bucket, chatId, msgId, fromId, isAdmin, ro
   const updatedRows = (await Promise.all(rows.map((r) => findAccount(r.id, null, env)))).filter(Boolean);
   const passes = await Promise.all(updatedRows.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
   const idArg = updatedRows.length === 1 ? String(updatedRows[0].id) : `${updatedRows[0].id}-${updatedRows[updatedRows.length - 1].id}`;
-  const buttons = buildIdCardButtons(idArg, isAdmin, true);
+  const copyRow = await makeSmartCopyRow(updatedRows, passes, env);
+  const buttons = buildIdCardButtons(idArg, isAdmin, true, copyRow);
   const cardText = updatedRows.length > 10 ? `✅ <b>Moved ${updatedRows.length} Ids (#${idArg}) to ${displayBucket(bucket)}!</b>` : updatedRows.map((r, i) => formatIdCard(r, passes[i], now, isAdmin)).join("\n\n").slice(0, 4000);
 
   if (msgId) await editTelegramText(chatId, msgId, cardText, buttons, env);
   else await sendTelegram(chatId, cardText, env, buttons);
 
   if (isAdmin && bucket === "partner_personal" && roles.partnerId) {
+    const pCopyRow = await makeSmartCopyRow(updatedRows, passes, env);
     await sendChunkedCards(
       roles.partnerId,
       `👤 <b>Personal List Updated!</b>\nAdmin added ${updatedRows.length} Id(s) to your Personal list:\n\n`,
       updatedRows.map((r, i) => formatIdCard(r, passes[i], now, false)),
-      [footerRow(false)],
+      [pCopyRow, footerRow(false)].filter(Boolean),
       env,
       FX_CONFETTI
     );
@@ -2179,35 +2344,60 @@ async function applyBucketChange(ids, bucket, chatId, msgId, fromId, isAdmin, ro
 }
 
 // ===================== LISTS, TRACKERS & MAIN MENU =====================
+function getBucketSql(bucket, isAdmin) {
+  if (!isAdmin && (bucket === "my_personal" || bucket === "personal")) bucket = "partner_personal";
+  if (bucket === "my_personal") {
+    return {
+      bucket,
+      where: "(category = 'my_personal' OR category = 'personal') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')",
+      title: "👤 My Personal",
+    };
+  }
+  if (bucket === "partner_personal") {
+    return {
+      bucket,
+      where: "category = 'partner_personal' AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')",
+      title: isAdmin ? "👥 Partner Personal" : "👤 Personal",
+    };
+  }
+  if (bucket === "not_active") {
+    return {
+      bucket,
+      where: "(category = 'not_active' OR status = 'not_active') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'pass_changed') AND shared_with IS NULL",
+      title: "⏳ Not Active",
+    };
+  }
+  if (bucket === "sold") {
+    return {
+      bucket,
+      where: "(category = 'sold' OR shared_with IS NOT NULL) AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')",
+      title: "🤝 Solds",
+    };
+  }
+  if (bucket === "unverified") {
+    return {
+      bucket,
+      where: "(status = 'unverified' OR category = 'unverified')" + (isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')"),
+      title: "❌ Unverified",
+    };
+  }
+  if (bucket === "pass_changed") {
+    return {
+      bucket,
+      where: "(status = 'pass_changed' OR category = 'pass_changed')" + (isAdmin ? "" : " AND category NOT IN ('my_personal', 'personal')"),
+      title: "🔐 Pass Changed",
+    };
+  }
+  return {
+    bucket: "stock",
+    where: "status NOT IN ('unverified', 'not_active', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'not_active', 'pass_changed') AND shared_with IS NULL",
+    title: "🟢 Stock",
+  };
+}
+
 async function sendBucketList(bucket, offset, chatId, isAdmin, env) {
   const now = Date.now(), limit = 10;
-  if (!isAdmin && (bucket === "my_personal" || bucket === "personal")) bucket = "partner_personal";
-
-  let where = "1=1", title = "🟢 Stock";
-  if (bucket === "my_personal") {
-    where = "(category = 'my_personal' OR category = 'personal') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')";
-    title = "👤 My Personal";
-  } else if (bucket === "partner_personal") {
-    where = "category = 'partner_personal' AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')";
-    title = isAdmin ? "👥 Partner Personal" : "👤 Personal";
-  } else if (bucket === "not_active") {
-    where = "(category = 'not_active' OR status = 'not_active') AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'pass_changed') AND shared_with IS NULL";
-    title = "⏳ Not Active";
-  } else if (bucket === "sold") {
-    where = "(category = 'sold' OR shared_with IS NOT NULL) AND status NOT IN ('unverified', 'pass_changed') AND category NOT IN ('unverified', 'pass_changed')";
-    title = "🤝 Solds";
-  } else if (bucket === "unverified") {
-    where = "(status = 'unverified' OR category = 'unverified')";
-    if (!isAdmin) where += " AND category NOT IN ('my_personal', 'personal')";
-    title = "❌ Unverified";
-  } else if (bucket === "pass_changed") {
-    where = "(status = 'pass_changed' OR category = 'pass_changed')";
-    if (!isAdmin) where += " AND category NOT IN ('my_personal', 'personal')";
-    title = "🔐 Pass Changed";
-  } else {
-    where = "status NOT IN ('unverified', 'not_active', 'pass_changed') AND category NOT IN ('my_personal', 'personal', 'partner_personal', 'sold', 'unverified', 'not_active', 'pass_changed') AND shared_with IS NULL";
-    title = "🟢 Stock";
-  }
+  const { bucket: resolvedBucket, where, title } = getBucketSql(bucket, isAdmin);
 
   const [countRes, rowsRes] = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) as c FROM accounts WHERE ${where}`),
@@ -2219,12 +2409,16 @@ async function sendBucketList(bucket, offset, chatId, isAdmin, env) {
   if (!results.length) return sendTelegram(chatId, `<b>${title}</b>\n━━━━━━━━━━━━━━━━━━\n📭 No Ids in this list yet.`, env, [footerRow(false)]);
 
   const passes = await Promise.all(results.map((r) => decryptText(r.password_enc, env.ENCRYPTION_KEY)));
-  if (results.length === 1 && offset === 0) return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, buildIdCardButtons(String(results[0].id), isAdmin, false));
+  const copyRow = await makeSmartCopyRow(results, passes, env, `cp:up:${resolvedBucket}:${offset}`, `cp:fl:${resolvedBucket}:${offset}`);
+
+  if (results.length === 1 && offset === 0) {
+    return sendTelegram(chatId, formatIdCard(results[0], passes[0], now, isAdmin), env, buildIdCardButtons(String(results[0].id), isAdmin, false, copyRow));
+  }
 
   const navRow = [];
-  if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `list:${bucket}:${Math.max(0, offset - limit)}` });
-  if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `list:${bucket}:${offset + limit}` });
-  const btnRows = navRow.length ? [navRow, footerRow(false)] : [footerRow(false)];
+  if (offset > 0) navRow.push({ text: "⬅️ Prev", callback_data: `list:${resolvedBucket}:${Math.max(0, offset - limit)}` });
+  if (offset + limit < total) navRow.push({ text: "Next ➡️", callback_data: `list:${resolvedBucket}:${offset + limit}` });
+  const btnRows = [copyRow, ...(navRow.length ? [navRow] : []), footerRow(false)].filter(Boolean);
 
   return sendChunkedCards(
     chatId,
@@ -2281,19 +2475,23 @@ function displayBucket(b) {
   return "Stock";
 }
 
-function buildIdCardButtons(idArg, isAdmin, includeUndo = false) {
-  const base = isAdmin
-    ? [
-        [{ text: "👤 My Personal", callback_data: `sb:my_personal:${idArg}` }, { text: "👥 Partner Personal", callback_data: `sb:partner_personal:${idArg}` }],
-        [{ text: "⏳ Not Active", callback_data: `sb:not_active:${idArg}` }, { text: "🟢 Stock", callback_data: `sb:stock:${idArg}` }],
-        [{ text: "🤝 Sold", callback_data: `askdays:${idArg}` }, { text: "❌ Unverified", callback_data: `sb:unverified:${idArg}` }],
-        [{ text: "🔐 Pass Changed", callback_data: `sb:pass_changed:${idArg}` }, { text: "🏷️ Sellers", callback_data: `smenu:${idArg}` }],
-      ]
-    : [
-        [{ text: "⏳ Not Active", callback_data: `sb:not_active:${idArg}` }, { text: "🟢 Stock", callback_data: `sb:stock:${idArg}` }],
-        [{ text: "🤝 Sold", callback_data: `askdays:${idArg}` }, { text: "❌ Unverified", callback_data: `sb:unverified:${idArg}` }],
-        [{ text: "🔐 Pass Changed", callback_data: `sb:pass_changed:${idArg}` }, { text: "🏷️ Sellers", callback_data: `smenu:${idArg}` }],
-      ];
+function buildIdCardButtons(idArg, isAdmin, includeUndo = false, copyRow = null) {
+  const base = [];
+  if (copyRow) base.push(copyRow);
+  if (isAdmin) {
+    base.push(
+      [{ text: "👤 My Personal", callback_data: `sb:my_personal:${idArg}` }, { text: "👥 Partner Personal", callback_data: `sb:partner_personal:${idArg}` }],
+      [{ text: "⏳ Not Active", callback_data: `sb:not_active:${idArg}` }, { text: "🟢 Stock", callback_data: `sb:stock:${idArg}` }],
+      [{ text: "🤝 Sold", callback_data: `askdays:${idArg}` }, { text: "❌ Unverified", callback_data: `sb:unverified:${idArg}` }],
+      [{ text: "🔐 Pass Changed", callback_data: `sb:pass_changed:${idArg}` }, { text: "🏷️ Sellers", callback_data: `smenu:${idArg}` }]
+    );
+  } else {
+    base.push(
+      [{ text: "⏳ Not Active", callback_data: `sb:not_active:${idArg}` }, { text: "🟢 Stock", callback_data: `sb:stock:${idArg}` }],
+      [{ text: "🤝 Sold", callback_data: `askdays:${idArg}` }, { text: "❌ Unverified", callback_data: `sb:unverified:${idArg}` }],
+      [{ text: "🔐 Pass Changed", callback_data: `sb:pass_changed:${idArg}` }, { text: "🏷️ Sellers", callback_data: `smenu:${idArg}` }]
+    );
+  }
   base.push(footerRow(includeUndo));
   return base;
 }
